@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -133,25 +135,51 @@ func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.T
 		// Trace coordination locks already cover all supported writers. A
 		// currently retained compatibility row is only evidence of incomplete
 		// history, never affirmative ownership.
-		for _, table := range tables {
-			rows, err := tx.QueryContext(ctx, "SELECT DISTINCT BINARY org_id,BINARY space_id,BINARY trace_id FROM "+s.table(table)+" WHERE "+predicate, args...)
+		//
+		// Every compatibility table is read in one statement. The maintenance
+		// fence stays held until this transaction commits, so one round trip
+		// per table would extend the lock by the whole compatibility scan.
+		retained := make([]map[traceSourceKey]bool, len(tables))
+		var rows *sql.Rows
+		if len(tables) > 0 {
+			branches := make([]string, 0, len(tables))
+			branchArgs := make([]any, 0, len(tables)*len(args))
+			for index, table := range tables {
+				branches = append(branches, "SELECT DISTINCT "+strconv.Itoa(index)+" AS source, BINARY org_id,BINARY space_id,BINARY trace_id FROM "+s.table(table)+" WHERE "+predicate)
+				branchArgs = append(branchArgs, args...)
+			}
+			rows, err = tx.QueryContext(ctx, strings.Join(branches, " UNION ALL "), branchArgs...)
 			if err != nil {
 				return nil, err
 			}
-			found := false
 			for rows.Next() {
+				var source int
 				var key traceSourceKey
-				if err = rows.Scan(&key.OrgID, &key.SpaceID, &key.TraceID); err != nil {
+				if err = rows.Scan(&source, &key.OrgID, &key.SpaceID, &key.TraceID); err != nil {
 					rows.Close()
 					return nil, err
 				}
-				found = true
-				result[key] = true
+				if source < 0 || source >= len(retained) {
+					rows.Close()
+					return nil, fmt.Errorf("unexpected retained key source %d", source)
+				}
+				if retained[source] == nil {
+					retained[source] = map[traceSourceKey]bool{}
+				}
+				retained[source][key] = true
 			}
 			err = rows.Err()
 			rows.Close()
 			if err != nil {
 				return nil, err
+			}
+		}
+		// Tables keep their order: the collation attribution below must see
+		// exactly the keys that earlier tables already established.
+		for index, table := range tables {
+			found := len(retained[index]) > 0
+			for key := range retained[index] {
+				result[key] = true
 			}
 			if !found || exact {
 				continue

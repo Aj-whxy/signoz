@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
@@ -46,8 +48,14 @@ func (s *oceanBaseStore) publishTraceBatch(ctx context.Context, org string, item
 	// Earlier chunks may remain committed if a later chunk fails. Each chunk
 	// reacquires the fence and retains every per-Trace revision/scope CAS.
 	data := make([]any, 0, len(items))
-	for offset := 0; offset < len(items); offset += projectionPublishChunkLimit {
-		end := offset + projectionPublishChunkLimit
+	// On a high-latency connection, bound the time under the global fence.
+	// The configured size may only reduce the existing per-commit maximum.
+	chunk := projectionPublishChunkLimit
+	if size, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE")); err == nil && size > 0 && size < chunk {
+		chunk = size
+	}
+	for offset := 0; offset < len(items); offset += chunk {
+		end := offset + chunk
 		if end > len(items) {
 			end = len(items)
 		}
