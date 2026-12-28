@@ -209,7 +209,7 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 	if len(capability) > 0 {
 		ready = capability[0]
 	} else {
-		ready, e = ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+		ready, e = ingest.PublicationStatisticsReady(ctx, tx, s.cfg.TablePrefix)
 		if e != nil {
 			return e
 		}

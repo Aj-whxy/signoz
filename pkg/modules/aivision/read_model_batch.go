@@ -73,6 +73,11 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if len(items) < 1 || len(items) > projectionPublishChunkLimit {
 		return nil, fmt.Errorf("invalid publication chunk count")
 	}
+	release, err := ingest.AdmitProjectionWriter(ctx, "publish")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := s.beginReadModel(ctx, false)
 	if err != nil {
 		return nil, err
@@ -101,7 +106,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if enabled {
 		for _, item := range items {
 			if bytes.Contains(item.Row, []byte(`"_statistics"`)) {
-				ready, e := ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+				ready, e := ingest.PublicationStatisticsReady(ctx, tx, s.cfg.TablePrefix)
 				if e != nil {
 					return nil, e
 				}

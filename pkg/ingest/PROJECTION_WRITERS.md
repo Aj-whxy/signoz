@@ -1,0 +1,25 @@
+# OceanBase trace writer scheduling
+
+Trace ingest, single-trace publication, publication chunks and backfill chunks
+share one FIFO queue per process. Each transaction waits before borrowing a
+database connection. Cancellation while queued skips the transaction. The
+writer releases its turn after commit or rollback, including on a failed
+transaction start. Log ingest bypasses this queue.
+
+The queue assumes one OceanBase store per process. Separate processes still
+compete for the same database row. The maintenance row remains authoritative
+for deletion, migration and suspension. Admission logs report the operation,
+wait in milliseconds and cancellation for failed waits and waits of at least
+100 ms.
+
+Set SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE to an integer from 1 through 24 to
+reduce the default maximum of 25 traces per transaction. Other values keep
+the default. Smaller chunks give queued writers more frequent turns and add
+commit overhead. Earlier chunks can remain committed if a later chunk fails.
+Each chunk checks the maintenance fence again. When publishing statistics,
+the transaction checks tables, typed columns, primary keys and the generated
+receipt in one metadata query. Results expire with the transaction.
+
+An OTLP trace or log request that encounters mysql.ErrInvalidConn during
+BeginTx receives HTTP 503 with Retry-After set to one second. The same error
+during a write or commit remains HTTP 500 because the outcome may be unknown.

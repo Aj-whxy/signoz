@@ -73,3 +73,57 @@ func TestStatisticsInitializerUsesEngineRowDDL(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationStatisticsProof(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectBegin()
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for _, v := range []struct {
+		tables, columns, keys, matches int
+		extra                          string
+		ok                             bool
+	}{
+		{2, 31, 7, 7, "STORED GENERATED", true},
+		{1, 31, 7, 7, "STORED GENERATED", false},
+		{2, 30, 7, 7, "STORED GENERATED", false},
+		{2, 31, 8, 7, "STORED GENERATED", false},
+		{2, 31, 7, 6, "STORED GENERATED", false},
+		{2, 31, 7, 7, "", false},
+	} {
+		mock.ExpectQuery("information_schema.TABLES").WillReturnRows(sqlmock.NewRows([]string{"tables", "columns", "keys", "matches", "kind", "extra", "expr"}).AddRow(v.tables, v.columns, v.keys, v.matches, "char(64)", v.extra, StatisticsReceiptExpression))
+		ok, err := PublicationStatisticsReady(t.Context(), tx, "test")
+		require.NoError(t, err)
+		require.Equal(t, v.ok, ok)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPublicationStatisticsMissingReceiptAndQueryFailure(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectBegin()
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	const query = "information_schema.TABLES.*information_schema.COLUMNS.*CROSS JOIN.*information_schema.STATISTICS"
+	rows := sqlmock.NewRows([]string{"tables", "columns", "keys", "matches", "kind", "extra", "expr"})
+	mock.ExpectQuery(query).WillReturnRows(rows)
+	ready, err := PublicationStatisticsReady(t.Context(), tx, "test")
+	require.NoError(t, err)
+	require.False(t, ready)
+
+	failure := errors.New("metadata unavailable")
+	mock.ExpectQuery(query).WillReturnError(failure)
+	ready, err = PublicationStatisticsReady(t.Context(), tx, "test")
+	require.ErrorIs(t, err, failure)
+	require.False(t, ready)
+	mock.ExpectRollback()
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}

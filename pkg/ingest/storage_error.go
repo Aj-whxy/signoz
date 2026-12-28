@@ -16,9 +16,20 @@ func retryableStorageError(err error) bool {
 	return errors.As(err, &databaseError) && (databaseError.Number == 1205 || databaseError.Number == 1213)
 }
 
+// Invalid connections are safe to retry only when BeginTx never returned
+// a transaction. In particular an error from Commit can be ambiguous.
+type storageBeginError struct{ error }
+
+func (e storageBeginError) Unwrap() error { return e.error }
+
+func retryableBeginFailure(err error) bool {
+	var begin storageBeginError
+	return errors.As(err, &begin) && errors.Is(begin, mysql.ErrInvalidConn)
+}
+
 func writeStorageError(w http.ResponseWriter, operation string, err error) {
 	status := http.StatusInternalServerError
-	if retryableStorageError(err) || IsTraceDeletionBusy(err) {
+	if retryableBeginFailure(err) || retryableStorageError(err) || IsTraceDeletionBusy(err) {
 		// OTLP/HTTP retries 429, 502, 503 and 504, not arbitrary 5xx.
 		// https://opentelemetry.io/docs/specs/otlp/#retryable-response-codes
 		status = http.StatusServiceUnavailable

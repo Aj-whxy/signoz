@@ -330,9 +330,16 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	if len(rows) == 0 {
 		return nil
 	}
+	if table == ep.tracesTable {
+		release, err := AdmitProjectionWriter(ctx, "ingest")
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	tx, err := ep.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin transaction for %s: %w", table, err)
+		return storageBeginError{fmt.Errorf("begin transaction for %s: %w", table, err)}
 	}
 	defer func() { _ = tx.Rollback() }()
 	tracking := false
