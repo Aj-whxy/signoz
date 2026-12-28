@@ -27,6 +27,12 @@ func (s *oceanBaseStore) traceSourceBatch(ctx context.Context, org, space string
 		}
 		seen[id] = true
 	}
+	// The managed projector already bisects batches exceeding its payload
+	// budget. Apply the remote row-count bound before fetching any payload;
+	// each accepted subset uses its own repeatable-read snapshot.
+	if limit, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE")); err == nil && limit > 0 && len(ids) > limit {
+		return readModelUnsupported("source_batch_payload_limit"), nil
+	}
 	return s.snapshotTraceBatch(ctx, org, space, ids)
 }
 

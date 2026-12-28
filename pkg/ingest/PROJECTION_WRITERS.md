@@ -23,3 +23,12 @@ receipt in one metadata query. Results expire with the transaction.
 An OTLP trace or log request that encounters mysql.ErrInvalidConn during
 BeginTx receives HTTP 503 with Retry-After set to one second. The same error
 during a write or commit remains HTTP 500 because the outcome may be unknown.
+
+For remote OceanBase, set SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE to a positive
+integer below 100 to cap trace IDs per read before opening a transaction.
+Invalid or absent values keep the protocol limit. The managed projector
+bisects on source_batch_payload_limit. A multi-trace read returning MySQL
+4012 with a live request uses the same signal only after successful rollback.
+Single-trace, transaction start and commit errors propagate.
+Each retry takes its own repeatable-read snapshot and
+publication still checks the generation and source revision.
