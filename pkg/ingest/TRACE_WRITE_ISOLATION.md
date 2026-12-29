@@ -37,8 +37,9 @@ Projection maintenance may be suspended or rebuilt independently. Its
 source revision can change without a new Span write. The write revision
 only advances on a changed committed chunk. Existing deletion gates and
 markers still apply. Purging an evidence Span invalidates the affected
-Trace accounting conservatively. For rollback, drain and restart the
-**same builds** with both flags disabled. A legacy write retires the
+Trace accounting conservatively. For W1 rollback, drain and restart the
+**same builds** with W1 disabled on both sides. Keep the retry and V2
+settings required by the ledger format. A legacy write retires the
 affected ledger and requires reconciliation before W1 can extend it again.
 
 ## Historical accounting
@@ -141,7 +142,7 @@ This ignores incoming restoration markers. Batch composition, JSON versus
 protobuf encoding and record order do not enter the receipt key for stable
 OTLP identities. Legacy position-derived IDs require stable positions.
 
-The receiver creates `<prefix>_otlp_applied_versions` on activation. It stores
+The default retry format (V1) creates `<prefix>_otlp_applied_versions` on activation. It stores
 a signal discriminator and a 32-byte digest, with one primary key per accepted
 version and no raw identifiers or content. Lookups and inserts use at most
 200 keys per statement. Deletion and provenance checks precede replay
@@ -155,12 +156,119 @@ still describe attempts. OTLP acceptance at the gateway remains asynchronous.
 The history has no automatic expiry, even on raw deletion. It is a replay
 tombstone without a reverse mapping. Budget the primary key, table overhead
 and replication per distinct version. Validate growth and retention policy
-before rollout. Do not prune history with older requests in flight. Disabling
+before rollout. Do not prune history with older requests in flight. For V1, disabling
 the option removes replay protection even if the table remains. The ledger
 cannot order distinct versions that have never committed, recover lost
 queue contents or distinguish a deliberate byte-identical restoration from
 a delayed retry. Use a new version attribute for an intentional restoration.
 Metrics do not use this table.
+
+## Optional exact receipt pages (V2)
+
+For an isolated receiver trial, use a **fresh, exclusive table prefix** and
+enable both `SIGNOZ_AIVISION_TRACE_RETRY_ENABLED=true` and
+`SIGNOZ_AIVISION_TRACE_RECEIPT_PACK_ENABLED=true`. Packing defaults to off.
+This receiver-only option works with legacy Spans, W1 Spans and logs.
+It does not change W1 accounting, the Collector or the lifetime of a receipt.
+
+V2 keeps the same table name and defines its own physical format.
+
+```sql
+CREATE TABLE <prefix>_otlp_applied_versions (
+  signal_type TINYINT NOT NULL,
+  receipt_key VARBINARY(32) NOT NULL,
+  packed VARBINARY(4002) NOT NULL,
+  PRIMARY KEY (signal_type, receipt_key)
+)
+```
+
+A hot row has the complete 32-byte digest as its key and an empty value.
+A page shares the first byte of every digest. It stores a 32-byte checksum
+bound to the signal, page key and contents, a two-byte child bitmap and
+up to 128 strictly ordered 31-byte suffixes. Each signal has 256 permanent
+one-byte root keys. A four-byte child key encodes the first byte, prefix
+width and two masked bytes. The candidate widths are 8, 10, 12, 16, 20 and
+24 bits. These are lookup hints. Equality uses all 256 bits. A saturated
+path retains additional versions in ordinary hot rows.
+
+One locking query probes hot keys and all candidate pages for at most
+200 incoming versions (up to 1,400 distinct primary keys). The root lock
+coordinates writers with packers. A missing root, a mismatched child bit
+on the probed path or a malformed page aborts the operation. A failed
+transaction cannot publish the page without removing its hot copies, or
+remove the hot copies without publishing the page. Each move re-reads the exact
+page bytes before deleting point keys to catch silent truncation. A corrupt
+page stops the affected write with a retryable 503. Pause the packer and
+repair the ledger before the exporter's finite retry deadline. Never treat
+a missing root as permission to initialize an empty history. The tradeoff is more
+bytes per lookup, more shared locks and potentially higher tail latency.
+Measure contention, write amplification and physical storage after comparable
+compaction before considering a rollout.
+
+### Maintenance and verification
+
+The batch size bounds moved entries. An ordered range scan may examine
+more entries when paths are saturated. Use the maintenance deadline and
+monitor lock waits before increasing the work rate.
+
+No scheduler runs automatically. Build the standalone command from the
+SigNoz root. Supply `SIGNOZ_TRACE_RECEIPT_PACK_DSN` through a secret manager
+in the command's environment. Use a dedicated MySQL-compatible connection
+with an explicit database and only the permissions to read and maintain
+the selected receipt table. Before the first transaction the command verifies the V2 column types,
+widths and nullability (including `packed VARBINARY(4002) NOT NULL`), the
+primary key and the absence of other unique keys. It opens one connection
+at a time and never creates tables or initializes the service.
+The prefix selects a table shared by all organizations using that prefix.
+Use the exact prefix of the isolated V2 trial.
+
+```sh
+go build -mod=readonly -o ./trace-receipt-pack ./pkg/ingest/cmd/trace-receipt-pack
+SIGNOZ_AIVISION_TRACE_RETRY_ENABLED=true \
+SIGNOZ_AIVISION_TRACE_RECEIPT_PACK_ENABLED=true \
+./trace-receipt-pack -apply -prefix trial25 -signal spans -bucket 0 \
+  -steps 4 -interval 500ms -timeout 3s
+```
+
+Both opt-ins, `-apply`, `-prefix`, `-signal` and `-bucket` are required.
+Choose `spans` or `logs` separately. The example visits buckets 0–3.
+Each step calls `ingest.PackTraceReceipts` once and moves at most 128 hashes
+in one transaction. The defaults are one step, a 500 ms pause between steps
+and a 3 s timeout per transaction. Use 1–64 steps without crossing bucket
+255, an interval from 100 ms to 5 s and a timeout from 100 ms to 10 s.
+The overall deadline is one minute.
+
+Each successful step emits a JSON line with `bucket`, `moved` and
+`next_bucket`. Resume by passing `next_bucket` as `-bucket` for the same
+prefix and signal. Bucket 255 reports 0 for the next pass. A zero move count
+only describes that bucket at that instant. Repeat passes to handle backlogs.
+Use Ctrl+C or SIGTERM to pause. On lock conflict, timeout, lost output or
+uncertain commit, retry the last unconfirmed bucket. The command stops on the
+first error, leaves earlier transactions committed and prints no connection
+details. An interrupted transaction can safely be retried.
+
+Use `ingest.ReadTraceReceipts(ctx, db, prefix, signal, limit)` offline with
+a positive count limit up to 4,000,000. It returns the complete sorted set
+of hex digests for V1 or V2 in a single data snapshot, or an error. Budget
+memory for that set. Compare it for each signal before and after maintenance
+at a stable input boundary. Do not log individual digests. Row counts include
+empty root pages and cannot substitute for exact membership.
+
+### Compatibility
+
+There is no online conversion. Startup rejects V1 or existing raw tables
+when creating V2. This build rejects a V2 table if either option is off.
+An earlier retry-enabled receiver references the absent V1 `version_hash`
+column and fails its write. Old receivers with retry disabled never consult
+the table. Exclude them with deployment and database write permissions
+before provisioning a V2 prefix. Do not run mixed writers. To end a trial,
+drain the queue and stop the isolated writers. Retain the V2 data and its
+reader together. Never reinterpret, truncate or expire the receipt table
+to force a downgrade.
+
+From the SigNoz root, run the codec, rollback and opt-in database checks with
+`go test -mod=readonly -count=1 ./pkg/ingest -run '^(TestReceiptPack|TestOceanBaseReceiptPack)'`.
+The database test requires one of the isolated test DSNs described below.
 
 ## Diagnosis admission
 

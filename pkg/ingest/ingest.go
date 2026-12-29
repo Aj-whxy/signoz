@@ -82,6 +82,7 @@ type endpoint struct {
 	traceDeletionKey string
 	invalidateW1     bool
 	traceRetry       bool
+	receiptPack      bool
 	tracesTable      string
 	logsTable        string
 	metricsTable     string
@@ -104,6 +105,10 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	}
 	w1 = w1 || cfg.TraceWriteIsolationEnabled
 	retry, err := traceRetryEnabled()
+	if err != nil {
+		return err
+	}
+	pack, err := receiptPackEnabled(retry)
 	if err != nil {
 		return err
 	}
@@ -132,19 +137,25 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		_ = db.Close()
 		return err
 	}
+	if err := configureReceipts(context.Background(), db, cfg.TablePrefix, retry, pack); err != nil {
+		_ = db.Close()
+		return err
+	}
 	if err := ensureSchema(context.Background(), db, cfg.TablePrefix); err != nil {
 		_ = db.Close()
 		return err
 	}
-	if err := ensureTraceDeletionSchema(context.Background(), db, cfg.TablePrefix); err != nil {
-		_ = db.Close()
-		return err
-	}
-	if retry {
-		if err := ensureRetrySchema(context.Background(), db, cfg.TablePrefix); err != nil {
+	// Close the first-start race with a V2 creator. Each side publishes
+	// its own tables before checking that the other writer did not win.
+	if !retry {
+		if err := configureReceipts(context.Background(), db, cfg.TablePrefix, false, false); err != nil {
 			_ = db.Close()
 			return err
 		}
+	}
+	if err := ensureTraceDeletionSchema(context.Background(), db, cfg.TablePrefix); err != nil {
+		_ = db.Close()
+		return err
 	}
 	if err := InitializeTracePageDimensions(context.Background(), db, cfg.TablePrefix); err != nil {
 		logger.Warn("trace page metadata unavailable; ingestion retained", "error", err)
@@ -179,6 +190,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		traceDeletion:    &traceDeletion,
 		invalidateW1:     invalidateW1,
 		traceRetry:       retry,
+		receiptPack:      pack,
 		traceDeletionKey: os.Getenv("SIGNOZ_TRACE_DELETION_KEY"),
 		tracesTable:      spansTable(cfg.TablePrefix),
 		logsTable:        logsTable(cfg.TablePrefix),

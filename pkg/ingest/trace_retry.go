@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-
 	"strings"
 
 	"github.com/go-sql-driver/mysql"
@@ -52,6 +51,7 @@ func ensureRetrySchema(ctx context.Context, db *sql.DB, prefix string) error {
 type deliveryVersions struct {
 	table  string
 	signal int
+	packed bool
 	hashes map[*any]string
 }
 
@@ -59,7 +59,7 @@ func (ep *endpoint) deliveryVersions(native bool) *deliveryVersions {
 	if !ep.traceRetry {
 		return nil
 	}
-	d := &deliveryVersions{table: tableName(ep.cfg.TablePrefix, retryTable), signal: 1, hashes: make(map[*any]string)}
+	d := &deliveryVersions{table: tableName(ep.cfg.TablePrefix, retryTable), signal: 1, packed: ep.receiptPack, hashes: make(map[*any]string)}
 	if !native {
 		d.signal = 2
 	}
@@ -95,6 +95,12 @@ func (d *deliveryVersions) pending(ctx context.Context, tx *sql.Tx, writes []tra
 	}
 	slices.Sort(keys)
 	for batch := range slices.Chunk(keys, traceCoordinationBatchSize) {
+		if d.packed {
+			if err := d.checkPacked(ctx, tx, batch, seen); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		args := []any{d.signal}
 		for _, k := range batch {
 			args = append(args, k)
@@ -152,7 +158,11 @@ func (d *deliveryVersions) record(ctx context.Context, tx *sql.Tx, rows [][]any)
 		}
 		// A unique-key race aborts the entire transaction. Never INSERT IGNORE
 		// followed by an unconditional upsert, even under READ COMMITTED.
-		_, err := tx.ExecContext(ctx, "INSERT INTO "+d.table+" (signal_type,version_hash) VALUES "+strings.TrimSuffix(strings.Repeat("(?,UNHEX(?)),", len(batch)), ","), args...)
+		columns, values := "(signal_type,version_hash)", "(?,UNHEX(?)),"
+		if d.packed {
+			columns, values = "(signal_type,receipt_key,packed)", "(?,UNHEX(?),''),"
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO "+d.table+" "+columns+" VALUES "+strings.TrimSuffix(strings.Repeat(values, len(batch)), ","), args...)
 		if err != nil {
 			var dbErr *mysql.MySQLError
 			if errors.As(err, &dbErr) && dbErr.Number == 1062 {
