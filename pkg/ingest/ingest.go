@@ -33,6 +33,9 @@ import (
 // configured for the query service: the same DSN and table prefix that
 // signoz-ob reads, so write and read share one storage contract.
 type Config struct {
+	// TraceWriteIsolationEnabled selects the bounded native Trace receiver.
+	// The gateway ACK policy and logs/metrics paths remain independent.
+	TraceWriteIsolationEnabled bool
 	// ProjectionMaintenanceDisabled is the single emergency ingest control.
 	// The zero value enables standard revision tracking.
 	ProjectionMaintenanceDisabled bool
@@ -77,6 +80,7 @@ type endpoint struct {
 	db               *sql.DB
 	traceDeletion    *traceDeletionStore
 	traceDeletionKey string
+	invalidateW1     bool
 	tracesTable      string
 	logsTable        string
 	metricsTable     string
@@ -93,6 +97,11 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger.Warn("otlp ingest endpoint disabled: internal key not configured")
 		return nil
 	}
+	w1, err := traceWriteIsolationEnabled()
+	if err != nil {
+		return err
+	}
+	w1 = w1 || cfg.TraceWriteIsolationEnabled
 	if cfg.TablePrefix == "" {
 		cfg.TablePrefix = defaultTablePrefix
 	}
@@ -140,11 +149,24 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger.Warn("projection summaries unavailable; ingestion retained", "error", err)
 	}
 	initCancel()
+	var invalidateW1 bool
+	if w1 {
+		err = ensureW1WriteSchema(context.Background(), db, cfg.TablePrefix)
+	} else {
+		// A coordinated rollback must retire accounting on the next legacy
+		// mutation. Do not create sidecars for installations that never opted in.
+		invalidateW1, err = hasW1Ledger(context.Background(), db, cfg.TablePrefix)
+	}
+	if err != nil {
+		_ = db.Close()
+		return fmt.Errorf("initialize trace write policy: %w", err)
+	}
 	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
 	ep := &endpoint{
 		cfg:              cfg,
 		db:               db,
 		traceDeletion:    &traceDeletion,
+		invalidateW1:     invalidateW1,
 		traceDeletionKey: os.Getenv("SIGNOZ_TRACE_DELETION_KEY"),
 		tracesTable:      spansTable(cfg.TablePrefix),
 		logsTable:        logsTable(cfg.TablePrefix),
@@ -152,7 +174,11 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger:           logger,
 	}
 	go ep.maintainTraceMedia()
-	router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
+	if w1 {
+		router.Handle("/v1/traces", w1OwnedBodyHandler{ep.handleW1Traces}).Methods(http.MethodPost)
+	} else {
+		router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
+	}
 	router.HandleFunc("/v1/logs", ep.handleLogs).Methods(http.MethodPost)
 	router.HandleFunc("/v1/metrics", ep.handleMetrics).Methods(http.MethodPost)
 	for _, action := range []string{"begin", "commit", "finish", "cancel", "state", "admit", "release", "gate", "resolve"} {
@@ -160,7 +186,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	}
 	logger.Info("otlp ingest endpoint registered",
 		slog.String("routes", "/v1/traces,/v1/logs,/v1/metrics"),
-		slog.String("table_prefix", cfg.TablePrefix))
+		slog.String("table_prefix", cfg.TablePrefix), slog.Bool("trace_write_isolation", w1))
 	return nil
 }
 
@@ -337,25 +363,19 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	defer func() { _ = tx.Rollback() }()
 	tracking := false
 	if table == ep.tracesTable {
-		enabled, generation, err := LockProjectionMaintenance(ctx, tx, ep.cfg.TablePrefix)
-		if err != nil {
-			return fmt.Errorf("lock projection maintenance before raw write: %w", err)
-		}
-		tracking = enabled && !ep.cfg.ProjectionMaintenanceDisabled
-		if !tracking && generation > 0 {
-			query := "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET enabled=FALSE,rebuild_required=TRUE WHERE id=1"
-			if ep.cfg.ProjectionMaintenanceDisabled {
-				query = "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET generation=generation+IF(enabled,1,0),enabled=FALSE,suspended=TRUE,rebuild_required=TRUE WHERE id=1"
-			}
-			if _, err := tx.ExecContext(ctx, query); err != nil {
-				return err
-			}
-		}
-	}
-	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
-		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID)
+		tracking, err = ep.lockTraceWriteMaintenance(ctx, tx)
 		if err != nil {
 			return err
+		}
+	}
+	var retryErr error
+	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
+		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false)
+		if err != nil {
+			if !IsTraceDeletionBusy(err) || len(rows) == 0 {
+				return err
+			}
+			retryErr = err
 		}
 		if len(rows) == 0 {
 			return nil
@@ -369,6 +389,13 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		}
 	}
 	if table == ep.tracesTable && columns == spanInsertColumns {
+		if ep.invalidateW1 {
+			for _, key := range traceSourceKeys(rows) {
+				if err := invalidateW1Ledger(ctx, tx, ep.cfg.TablePrefix, key); err != nil {
+					return err
+				}
+			}
+		}
 		rows, err = prepareTraceMediaRows(ctx, tx, ep.cfg.TablePrefix, rows)
 		if err != nil {
 			return errors.WrapInternalf(err, errors.CodeInternal, "prepare trace media")
@@ -397,5 +424,23 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction for %s: %w", table, err)
 	}
-	return nil
+	return retryErr
+}
+
+func (ep *endpoint) lockTraceWriteMaintenance(ctx context.Context, tx *sql.Tx) (bool, error) {
+	enabled, generation, err := LockProjectionMaintenance(ctx, tx, ep.cfg.TablePrefix)
+	if err != nil {
+		return false, fmt.Errorf("lock projection maintenance before raw write: %w", err)
+	}
+	tracking := enabled && !ep.cfg.ProjectionMaintenanceDisabled
+	if !tracking && generation > 0 {
+		query := "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET enabled=FALSE,rebuild_required=TRUE WHERE id=1"
+		if ep.cfg.ProjectionMaintenanceDisabled {
+			query = "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET generation=generation+IF(enabled,1,0),enabled=FALSE,suspended=TRUE,rebuild_required=TRUE WHERE id=1"
+		}
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return false, err
+		}
+	}
+	return tracking, nil
 }

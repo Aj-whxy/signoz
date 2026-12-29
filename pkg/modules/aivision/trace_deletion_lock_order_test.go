@@ -25,6 +25,12 @@ func expectProjectionDeletionGate(mock sqlmock.Sqlmock, agent, gate string) {
 		WithArgs("org", "space", agent).WillReturnRows(sqlmock.NewRows([]string{"gate_request"}).AddRow(gate))
 }
 
+func expectProjectionCommand(mock sqlmock.Sqlmock, org, agent, id string) {
+	mock.ExpectQuery("SELECT phase,.*trace_ids.* FROM .*trace_delete_commands.*FOR UPDATE").
+		WithArgs(org, "space", agent, "deletion-request").
+		WillReturnRows(sqlmock.NewRows([]string{"phase", "trace_ids"}).AddRow("prepared", `["`+id+`"]`))
+}
+
 func expectProjectionDeletionTraceCheck(mock sqlmock.Sqlmock, p traceProjection, marked bool, floor int64) {
 	mock.ExpectExec("INSERT INTO .*trace_delete_ownership").WithArgs("org", "space", p.TraceID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -47,7 +53,7 @@ func TestPublicationBatchLocksAllAgentGatesBeforeSortedTraceKeys(t *testing.T) {
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}, traceDeletionEnabled: true}
 	items := publicationItems(5)
 	items[0], items[1] = items[1], items[0]
-	for i, agent := range []string{"z", "a", "busy", "wrong-generation", "z"} {
+	for i, agent := range []string{"busy", "a", "busy", "wrong-generation", "z"} {
 		items[i].SpaceID, items[i].AgentUUID = "space", agent
 	}
 	items[3].MaintenanceGeneration = 2
@@ -56,6 +62,7 @@ func TestPublicationBatchLocksAllAgentGatesBeforeSortedTraceKeys(t *testing.T) {
 	expectProjectionMaintenance(mock, true, true)
 	expectProjectionDeletionGate(mock, "a", "")
 	expectProjectionDeletionGate(mock, "busy", "deletion-request")
+	expectProjectionCommand(mock, "org", "busy", items[2].TraceID)
 	expectProjectionDeletionGate(mock, "z", "")
 	mock.ExpectExec("INSERT INTO .*trace_delete_ownership").
 		WithArgs("org", "space", items[1].TraceID, "org", "space", items[0].TraceID, "org", "space", items[4].TraceID).
@@ -68,15 +75,17 @@ func TestPublicationBatchLocksAllAgentGatesBeforeSortedTraceKeys(t *testing.T) {
 		WithArgs("org", "space", items[1].TraceID, "org", "space", items[0].TraceID, "org", "space", items[4].TraceID).
 		WillReturnRows(provenance)
 
-	// Receipts retain input order. Closed gates, retired IDs, old generation
-	// and old revisions keep their current unsupported results.
-	expectProjectionDeletionGate(mock, "z", "")
+	// The first Trace and the target share an Agent. Lock and publish
+	// only the sibling, retaining the input order of all five receipts.
+	expectProjectionDeletionGate(mock, "busy", "deletion-request")
+	expectProjectionCommand(mock, "org", "busy", items[2].TraceID)
 	expectProjectionDeletionTraceCheck(mock, items[0], false, 0)
 	expectPublicationSource(mock, items[0], 1)
 	expectPublicationWrite(mock, items[0], nil)
 	expectProjectionDeletionGate(mock, "a", "")
 	expectProjectionDeletionTraceCheck(mock, items[1], true, 0)
 	expectProjectionDeletionGate(mock, "busy", "deletion-request")
+	expectProjectionCommand(mock, "org", "busy", items[2].TraceID)
 	expectProjectionDeletionGate(mock, "z", "")
 	expectProjectionDeletionTraceCheck(mock, items[4], false, 3)
 	mock.ExpectCommit()
@@ -116,6 +125,7 @@ func TestTraceMediaUploadLockFailureIsRetryable(t *testing.T) {
 				mock.ExpectQuery("SELECT gate_request FROM .*trace_delete_agents.*FOR UPDATE").
 					WithArgs(supplementTestOrg, "space", "agent").
 					WillReturnRows(sqlmock.NewRows([]string{"gate_request"}).AddRow("deletion-request"))
+				expectProjectionCommand(mock, supplementTestOrg, "agent", strings.Repeat("a", 32))
 			} else {
 				gate.WillReturnError(errors.WrapInternalf(&mysql.MySQLError{Number: tc.failCode}, errors.CodeInternal, "write gate"))
 			}

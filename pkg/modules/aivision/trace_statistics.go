@@ -2,7 +2,6 @@ package aivision
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -185,7 +184,7 @@ func boolInt(value bool) int {
 	return 0
 }
 
-func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org string, p traceProjection, capability ...bool) error {
+func (s *oceanBaseStore) publishStatistics(ctx context.Context, w *projectionWriter, org string, p traceProjection, capability ...bool) error {
 	facts, e := parseTraceStatistics(p)
 	if e != nil {
 		return e
@@ -209,7 +208,7 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 	if len(capability) > 0 {
 		ready = capability[0]
 	} else {
-		ready, e = ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+		ready, e = ingest.TraceStatisticsSchemaReady(ctx, w.tx, s.cfg.TablePrefix)
 		if e != nil {
 			return e
 		}
@@ -220,12 +219,12 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 	// Source CAS and the maintenance fence are already held by the caller. A
 	// reprojected Trace replaces its entire contribution, including removed calls.
 	for _, suffix := range []string{"call_statistics", "trace_statistics"} {
-		if _, e = tx.ExecContext(ctx, "DELETE FROM "+s.readModelTable(suffix)+" WHERE org_id=? AND space_id=? AND trace_id=?", org, p.SpaceID, p.TraceID); e != nil {
+		if e = w.exec(ctx, "DELETE FROM "+s.readModelTable(suffix)+" WHERE org_id=? AND space_id=? AND trace_id=?", org, p.SpaceID, p.TraceID); e != nil {
 			return e
 		}
 	}
 	trace := facts.Trace
-	if _, e = tx.ExecContext(ctx, "INSERT INTO "+s.readModelTable("trace_statistics")+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount); e != nil {
+	if e = w.exec(ctx, "INSERT INTO "+s.readModelTable("trace_statistics")+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount); e != nil {
 		return e
 	}
 	if !eligible {
@@ -243,7 +242,7 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 		}
 		values = append(values, call.Cost.Currency)
 		query := "INSERT INTO " + s.readModelTable("call_statistics") + " (org_id,space_id,trace_id,observation_id,kind,start_ns,model,provider,ambiguous,input_tokens,output_tokens,total_tokens,cache_read_input_tokens,cache_write_input_tokens,reasoning_tokens,cost_total,cost_input,cost_output,cost_currency) VALUES (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
-		if _, e = tx.ExecContext(ctx, query, values...); e != nil {
+		if e = w.exec(ctx, query, values...); e != nil {
 			return e
 		}
 	}

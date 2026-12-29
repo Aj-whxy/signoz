@@ -53,6 +53,7 @@ func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaExecutor
  org_id VARCHAR(255) NOT NULL, space_id VARCHAR(255) NOT NULL, trace_id VARCHAR(32) NOT NULL,
  source_revision BIGINT UNSIGNED NOT NULL, user_id VARCHAR(255) NOT NULL DEFAULT '', agent_product VARCHAR(255) NOT NULL DEFAULT '', scope_valid BOOLEAN NOT NULL DEFAULT FALSE, min_timestamp BIGINT UNSIGNED NOT NULL,
  max_timestamp BIGINT UNSIGNED NOT NULL, dirty BOOLEAN NOT NULL DEFAULT TRUE,
+ summary_limit_v1 VARCHAR(96) DEFAULT NULL,
  PRIMARY KEY(org_id,space_id,trace_id), KEY idx_source_window(org_id,space_id,min_timestamp,max_timestamp),
  KEY idx_source_dirty(org_id,space_id,dirty,trace_id)
  ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`, tableName(prefix, "trace_sources")),

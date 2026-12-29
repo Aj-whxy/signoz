@@ -120,17 +120,47 @@ func compareDeletionAgents(a, b deletionAgent) int {
 	return strings.Compare(a.Agent, b.Agent)
 }
 
-func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string) ([][]any, error) {
+func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool) ([][]any, error) {
 	writes, err := parseTraceDeletionWrites(rows, native, configuredOrg)
 	if err != nil {
 		return nil, err
 	}
 	var agents []deletionAgent
-	var keys []traceSourceKey
 	for _, write := range writes {
 		if write.agent.valid() {
 			agents = append(agents, write.agent)
 		}
+		for _, ref := range write.refs {
+			agents = append(agents, ref.deletionAgent)
+		}
+	}
+	slices.SortFunc(agents, compareDeletionAgents)
+	fences := map[deletionAgent]traceFence{}
+	for _, agent := range slices.Compact(agents) {
+		fence, err := s.traceFence(ctx, tx, agent, true)
+		if err != nil {
+			return nil, err
+		}
+		fences[agent] = fence
+	}
+	// Preserve the original Agent-before-Trace lock order. Never create
+	// ownership or evidence for a row that will be retried.
+	var busy bool
+	var keys []traceSourceKey
+	open := writes[:0]
+	for _, write := range writes {
+		blocked := fences[write.agent].blocks(write.trace.TraceID)
+		if write.unprovenTarget != "" && fences[write.agent].blocks(write.unprovenTarget) {
+			blocked = true
+		}
+		for _, ref := range write.refs {
+			blocked = blocked || fences[ref.deletionAgent].blocks(ref.Trace)
+		}
+		if blocked {
+			busy = true
+			continue
+		}
+		open = append(open, write)
 		if acceptsTraceDeletionID(write.trace.TraceID) {
 			keys = append(keys, write.trace)
 		}
@@ -138,20 +168,13 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			keys = append(keys, traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget})
 		}
 		for _, ref := range write.refs {
-			agents = append(agents, ref.deletionAgent)
 			keys = append(keys, traceSourceKey{ref.Org, ref.Space, ref.Trace})
 		}
 	}
-	slices.SortFunc(agents, compareDeletionAgents)
-	for _, agent := range slices.Compact(agents) {
-		gate, err := s.lockGate(ctx, tx, agent)
-		if err != nil {
-			return nil, err
-		}
-		if gate != "" {
-			return nil, errTraceDeletionBusy
-		}
+	if busy && len(open) == 0 {
+		return nil, errTraceDeletionBusy
 	}
+	writes = open
 	slices.SortFunc(keys, compareSourceKeys)
 	keys = slices.Compact(keys)
 	state, err := s.lockTraceKeys(ctx, tx, keys)
@@ -168,13 +191,14 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			unseen = append(unseen, key)
 		}
 	}
-	retained, err := s.retainedTraceKeys(ctx, tx, unseen)
+	retained, err := s.retainedTraceKeys(ctx, tx, unseen, w1)
 	if err != nil {
 		return nil, err
 	}
 	touched := map[traceSourceKey]bool{}
 	live := make([][]any, 0, len(rows))
 	accepted := make([]traceDeletionWrite, 0, len(rows))
+rowsLoop:
 	for _, write := range writes {
 		owner, linked := state[write.trace]
 		if !linked {
@@ -191,12 +215,18 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 				continue
 			}
 			for _, agent := range state[key].Owners {
-				gate, err := s.readGate(ctx, tx, deletionAgent{key.OrgID, key.SpaceID, agent})
-				if err != nil {
-					return nil, err
+				scope := deletionAgent{key.OrgID, key.SpaceID, agent}
+				gate, ok := fences[scope]
+				if !ok {
+					gate, err = s.traceFence(ctx, tx, scope, false)
+					if err != nil {
+						return nil, err
+					}
+					fences[scope] = gate
 				}
-				if gate != "" {
-					return nil, errTraceDeletionBusy
+				if gate.blocks(key.TraceID) {
+					busy = true
+					continue rowsLoop
 				}
 			}
 		}
@@ -247,6 +277,11 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			}
 		}
 	}
+	// Legacy OTLP has one retry status per request. Allow the caller to
+	// commit the disjoint upserts first. W1 already splits by Trace.
+	if busy {
+		return live, errTraceDeletionBusy
+	}
 	return live, nil
 }
 
@@ -292,8 +327,8 @@ func (s traceDeletionStore) linkEvidence(ctx context.Context, tx *sql.Tx, write 
 func TraceProjectionWriteAllowed(ctx context.Context, tx *sql.Tx, prefix, org, space, agent, trace string, revision int64) (bool, error) {
 	s := traceDeletionStore{prefix: prefix}
 	scope := deletionAgent{org, space, agent}
-	gate, err := s.lockGate(ctx, tx, scope)
-	if err != nil || gate != "" {
+	gate, err := s.traceFence(ctx, tx, scope, true)
+	if err != nil || gate.blocks(trace) {
 		return false, err
 	}
 	key := traceSourceKey{org, space, trace}

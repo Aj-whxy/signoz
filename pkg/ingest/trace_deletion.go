@@ -341,7 +341,7 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 		return nil, err
 	}
 	var statistics []string
-	for _, table := range []string{"trace_statistics", "call_statistics"} {
+	for _, table := range append([]string{"trace_statistics", "call_statistics"}, bodyTrialTables...) {
 		if optional[table] {
 			statistics = append(statistics, table)
 		}
@@ -426,6 +426,7 @@ func (s traceDeletionStore) setCommandPhase(ctx context.Context, tx *sql.Tx, inp
 
 func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input traceDeletionInput) (traceDeletionResult, error) {
 	result := traceDeletionResult{Phase: "open", Sources: []traceDeletionSource{}}
+	fences := make(map[deletionAgent]traceFence)
 	for _, id := range input.TraceIDs {
 		key := traceSourceKey{input.Org, input.Space, id}
 		ownership, err := s.readOwnership(ctx, tx, key, false)
@@ -440,11 +441,15 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 			continue
 		}
 		source := traceDeletionSource{deletionAgent{input.Org, input.Space, agent}, id, ownership.SourceID}
-		gate, err := s.readGate(ctx, tx, source.deletionAgent)
-		if err != nil {
-			return result, err
+		gate, ok := fences[source.deletionAgent]
+		if !ok {
+			gate, err = s.traceFence(ctx, tx, source.deletionAgent, false)
+			if err != nil {
+				return result, err
+			}
+			fences[source.deletionAgent] = gate
 		}
-		if gate != "" {
+		if gate.blocks(id) {
 			return result, errTraceDeletionBusy
 		}
 		result.Sources = append(result.Sources, source)
@@ -453,12 +458,13 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 }
 
 func (s traceDeletionStore) optionalPurgeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
-	names := []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics"}
+	names := []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable}
+	names = append(names, bodyTrialTables...)
 	args := make([]any, 0, len(names))
 	for _, name := range names {
 		args = append(args, s.prefix+"_"+name)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?,?,?)", args...)
+	rows, err := tx.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ("+strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+")", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +475,23 @@ func (s traceDeletionStore) optionalPurgeTables(ctx context.Context, tx *sql.Tx)
 		if err = rows.Scan(&name); err != nil {
 			return nil, err
 		}
-		optional[strings.TrimPrefix(name, s.prefix+"_")] = true
+		for _, suffix := range names {
+			if strings.EqualFold(name, s.prefix+"_"+suffix) {
+				if optional[suffix] {
+					return nil, errTraceDeletionUnavailable
+				}
+				optional[suffix] = true
+				break
+			}
+		}
 	}
-	return optional, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if optional[bodyBlocks] != optional[bodyViews] || optional[bodyBlocks+"_day"] != optional[bodyViews+"_day"] {
+		return nil, errTraceDeletionUnavailable
+	}
+	return optional, nil
 }
 
 func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []traceDeletionSource, artifacts []traceEvidenceArtifact) error {
@@ -488,11 +508,14 @@ func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []tra
 		if _, err := tx.ExecContext(ctx, "INSERT INTO "+s.table(markerDeletionTable)+" (org_id,space_id,trace_id,agent_id) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=VALUES(agent_id)", append(values, source.Agent)...); err != nil {
 			return err
 		}
+		if err := s.purgeBodyCopies(ctx, tx, optional, key, "", &source); err != nil {
+			return err
+		}
 		// Use the current trace predicate at mutation, not log_id alone. If an
 		// upsert moved a log to another Trace while we were planning, leave it there.
-		for _, name := range []string{"traces", "logs", "trace_media", "trace_media_original", "trace_projections", "trace_statistics", "call_statistics"} {
+		for _, name := range []string{"traces", "logs", "trace_media", "trace_media_original", "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable} {
 			switch name {
-			case "trace_projections", "trace_statistics", "call_statistics":
+			case "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable:
 				if !optional[name] {
 					continue
 				}
@@ -535,10 +558,23 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 	}
 	if op == "gate" {
 		gate, err := s.readGate(ctx, tx, in.deletionAgent)
-		if err == nil && gate != "" {
-			err = errTraceDeletionBusy
+		if err != nil || gate == "" {
+			return result, err
 		}
-		return result, err
+		// The collector checks a whole envelope. A disjoint row can proceed
+		// to the authoritative per-row checks in the write transaction.
+		if len(in.TraceIDs) > 0 {
+			fence, err := s.fenceForCommand(ctx, tx, in.deletionAgent, gate, false)
+			if err != nil {
+				return result, err
+			}
+			for _, id := range in.TraceIDs {
+				if !fence.blocks(id) {
+					return result, nil
+				}
+			}
+		}
+		return result, errTraceDeletionBusy
 	}
 	gate, err := s.lockGate(ctx, tx, in.deletionAgent)
 	if err != nil {

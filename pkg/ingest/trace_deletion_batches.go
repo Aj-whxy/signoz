@@ -110,8 +110,34 @@ func (s traceDeletionStore) retainedTraceTables(ctx context.Context, tx *sql.Tx)
 	return tables, nil
 }
 
-func (s traceDeletionStore) retainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey) (map[traceSourceKey]bool, error) {
-	return s.findRetainedTraceKeys(ctx, tx, keys, false)
+func (s traceDeletionStore) retainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, w1 bool) (map[traceSourceKey]bool, error) {
+	if !w1 || len(keys) != 1 || !w1BatchedProbesEnabled() {
+		return s.findRetainedTraceKeys(ctx, tx, keys, false)
+	}
+	// The writer only needs to know whether the unseen key has any retained
+	// content. Keep discovery in this transaction and let each table compare
+	// the bound key under its own collation. A physical alias must also mark
+	// the requested key incomplete. Exact evidence and purge scans stay separate.
+	tables, err := s.retainedTraceTables(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	key := keys[0]
+	checks := make([]string, 0, len(tables))
+	args := make([]any, 0, 3*len(tables))
+	for _, table := range tables {
+		checks = append(checks, "EXISTS(SELECT 1 FROM "+s.table(table)+" WHERE "+deletionTraceWhere+")")
+		args = append(args, key.OrgID, key.SpaceID, key.TraceID)
+	}
+	var hit int
+	if err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(checks, " OR "), args...).Scan(&hit); err != nil {
+		return nil, err
+	}
+	retained := map[traceSourceKey]bool{}
+	if hit != 0 {
+		retained[key] = true
+	}
+	return retained, nil
 }
 
 func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, exact bool, extraTables ...string) (map[traceSourceKey]bool, error) {

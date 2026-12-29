@@ -23,18 +23,18 @@ func LockTraceProjectionBatch(ctx context.Context, tx *sql.Tx, prefix, org strin
 		agents = append(agents, deletionAgent{org, target.SpaceID, target.AgentID})
 	}
 	slices.SortFunc(agents, compareDeletionAgents)
-	open := make(map[deletionAgent]bool, len(agents))
+	fences := make(map[deletionAgent]traceFence, len(agents))
 	for _, agent := range slices.Compact(agents) {
-		gate, err := s.lockGate(ctx, tx, agent)
+		gate, err := s.traceFence(ctx, tx, agent, true)
 		if err != nil {
 			return err
 		}
-		open[agent] = gate == ""
+		fences[agent] = gate
 	}
 
 	keys := make([]traceSourceKey, 0, len(targets))
 	for _, target := range targets {
-		if open[deletionAgent{org, target.SpaceID, target.AgentID}] {
+		if !fences[deletionAgent{org, target.SpaceID, target.AgentID}].blocks(target.TraceID) {
 			keys = append(keys, traceSourceKey{org, target.SpaceID, target.TraceID})
 		}
 	}

@@ -82,7 +82,7 @@ func validateTraceDeletionInput(op string, input *traceDeletionInput) error {
 			return errTraceDeletionInvalid
 		}
 	}
-	if op == "begin" || op == "resolve" {
+	if op == "begin" || op == "resolve" || (op == "gate" && input.TraceIDs != nil) {
 		ids, err := canonicalDeletionIDs(input.TraceIDs)
 		if err != nil {
 			return err
