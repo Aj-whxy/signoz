@@ -409,7 +409,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	var retryErr error
 	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
 		versions := ep.deliveryVersions(table == ep.tracesTable)
-		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false, versions)
+		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false, versions, false)
 		if err != nil {
 			if !IsTraceDeletionBusy(err) || len(rows) == 0 {
 				return err

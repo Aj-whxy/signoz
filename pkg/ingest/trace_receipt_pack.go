@@ -260,9 +260,12 @@ func decodeReceiptPage(signal int, key string, b []byte) (*receiptPage, error) {
 
 type receiptPages map[string]*receiptPage
 
-// Use a single bounded locking read for the hot key and every possible
-// page. Moves and competing deliveries take the same permanent root lock.
-// SQL deadlocks abort the whole transaction and use the normal retry path.
+// Fetch the hot key and every possible page in ONE statement. The W1 trial
+// has locked the destination Trace, serializing all writes of that version.
+// Its READ COMMITTED statement observes a committed receipt either before
+// or after an atomic pack, even when the packer currently owns the bucket.
+// A second SELECT or a transaction-old snapshot could miss a moved key.
+// Packers and other deliveries retain the permanent root lock.
 func (d *deliveryVersions) loadPages(ctx context.Context, tx *sql.Tx, hashes []string, includeHot bool) (receiptPages, map[string]bool, error) {
 	keys := make([]string, 0, len(hashes)*(len(receiptBits)+1))
 	for _, hash := range hashes {
@@ -278,7 +281,10 @@ func (d *deliveryVersions) loadPages(ctx context.Context, tx *sql.Tx, hashes []s
 	for _, k := range keys {
 		args = append(args, []byte(k))
 	}
-	q := "SELECT receipt_key,packed FROM " + d.table + " WHERE signal_type=? AND receipt_key IN (" + receiptPlaceholders(len(keys)) + ") ORDER BY receipt_key FOR UPDATE"
+	q := "SELECT receipt_key,packed FROM " + d.table + " WHERE signal_type=? AND receipt_key IN (" + receiptPlaceholders(len(keys)) + ") ORDER BY receipt_key"
+	if !includeHot || d.snapshotTx != tx || d.signal != 1 {
+		q += " FOR UPDATE"
+	}
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, nil, err

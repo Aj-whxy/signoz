@@ -15,8 +15,7 @@ type TraceProjectionTarget struct {
 	TraceID string
 }
 
-// TraceProjectionLocks is valid only in the transaction holding the
-// maintenance latch. Missing, blocked and marked targets have no permission.
+// TraceProjectionLocks is valid only in its publication transaction. Missing, blocked and marked targets have no permission.
 type TraceProjectionLocks struct {
 	tx          *sql.Tx
 	prefix, org string
@@ -35,6 +34,16 @@ func (l *TraceProjectionLocks) Allows(tx *sql.Tx, prefix, org string, target Tra
 // order as ingest. Do not reuse these permissions after commit or across chunks.
 // Source revision, scope and maintenance generation still require their own CAS.
 func LockTraceProjectionBatch(ctx context.Context, tx *sql.Tx, prefix, org string, targets []TraceProjectionTarget) (*TraceProjectionLocks, error) {
+	return lockTraceProjectionBatch(ctx, tx, prefix, org, targets, false)
+}
+
+// LockTargets reserves per-Trace deletion keys for publication. The
+// transaction must be READ COMMITTED when using deferred validation.
+func (f *ProjectionWriteFence) LockTargets(ctx context.Context, org string, targets []TraceProjectionTarget) (*TraceProjectionLocks, error) {
+	return lockTraceProjectionBatch(ctx, f.tx, f.prefix, org, targets, f.optimistic)
+}
+
+func lockTraceProjectionBatch(ctx context.Context, tx *sql.Tx, prefix, org string, targets []TraceProjectionTarget, optimistic bool) (*TraceProjectionLocks, error) {
 	if len(targets) > traceCoordinationBatchSize {
 		return nil, errTraceDeletionInvalid
 	}
@@ -49,8 +58,9 @@ func LockTraceProjectionBatch(ctx context.Context, tx *sql.Tx, prefix, org strin
 	}
 	slices.SortFunc(agents, compareDeletionAgents)
 	fences := make(map[deletionAgent]traceFence, len(agents))
-	for _, agent := range slices.Compact(agents) {
-		gate, err := s.traceFence(ctx, tx, agent, true)
+	agents = slices.Compact(agents)
+	for _, agent := range agents {
+		gate, err := s.traceFence(ctx, tx, agent, !optimistic)
 		if err != nil {
 			return nil, err
 		}
@@ -69,6 +79,21 @@ func LockTraceProjectionBatch(ctx context.Context, tx *sql.Tx, prefix, org strin
 	floors := make(map[traceSourceKey]int64, len(keys))
 	if _, err := s.lockTraceKeysWithFloors(ctx, tx, slices.Compact(keys), floors); err != nil {
 		return nil, err
+	}
+	// Revalidate without taking an Agent lock after the Trace locks.
+	// A concurrent begin reserves all requested IDs, including missing
+	// ones, so READ COMMITTED now observes its gate or orders us first.
+	if optimistic && len(open) > 0 {
+		for _, agent := range agents {
+			gate, err := s.traceFence(ctx, tx, agent, false)
+			if err != nil {
+				return nil, err
+			}
+			fences[agent] = gate
+		}
+		open = slices.DeleteFunc(open, func(target TraceProjectionTarget) bool {
+			return fences[deletionAgent{org, target.SpaceID, target.AgentID}].blocks(target.TraceID)
+		})
 	}
 	marked, err := s.projectionMarkers(ctx, tx, org, open)
 	if err != nil {

@@ -277,6 +277,50 @@ From the SigNoz root, run the codec, rollback and opt-in database checks with
 `go test -mod=readonly -count=1 ./pkg/ingest -run '^(TestReceiptPack|TestOceanBaseReceiptPack)'`.
 The database test requires one of the isolated test DSNs described below.
 
+## OceanSeek concurrency trial
+
+Only the literal value `SIGNOZ_AIVISION_TRACE_CONCURRENCY_TRIAL=1` selects
+this experimental path. Leave it unset in normal deployments. It is independent
+of the existing W1, retry, V2 packing and projection switches. It changes no
+table definitions. Qualify only a homogeneous test fleet on OceanSeek with
+READ COMMITTED and a working `FOR UPDATE WAIT 1`. Drain in-flight writers before
+changing modes. Keep the receiver and publication transactions near the
+database. Remote callers can submit the same OTLP and batch publication
+requests over HTTP.
+
+- Eligible W1 chunks and single or batch publishers read the enabled
+  maintenance generation first. They lock the control row immediately before
+  commit and require an enabled, supported schema and the original generation.
+  A lock error or stale generation rolls back the chunk. Earlier committed
+  chunks retain their receipts. Suspension can revoke a transaction in flight.
+  Commit still has a short exclusive section.
+- With deletion tracking, filter on the Agent gate, reserve the destination
+  Trace keys in sorted order and recheck the gate under READ COMMITTED.
+  Deletion preparation reserves absent IDs too. This orders a conflicting
+  deletion before or after the write without pinning unrelated Traces behind
+  the Agent row. Legacy, media and evidence writers and maintenance controls
+  keep their original ordering. Opposite lock orders can still conflict on a
+  common key. Do not infer safe mixed-version rollout from disjoint-key tests.
+- In W1, after destination locking, a single READ COMMITTED statement reads
+  the hot keys and all possible V2 pages without locking each bucket root.
+  A pack is atomic, so the statement sees a key on one side of the move.
+  Never separate these reads. Packers, logs and other write paths retain
+  their locking probes. Pages still require full integrity checks.
+- Two normal slots remain available for small single-Span deliveries. A
+  separate slot handles envelopes over 64 KiB, multiple Spans before dedup,
+  expanded candidates over 64 KiB and isolated media or evidence. Two
+  additional lookahead slots bound unknown-length bodies up to 64 KiB plus
+  one byte before switching classes. A handoff cannot spend a second wait
+  budget. If its destination is full the receiver returns 429 and
+  `Retry-After: 1` before changing storage. The initial wait remains 100 ms.
+  Slow declared-small uploads can still consume ordinary capacity.
+
+The trial can admit three writes and two bounded pre-reads per process.
+This exceeds the default two-request concurrency policy. Measure memory,
+connection use, shared pool contention and recovery under saturation before
+changing the default. Admission is process-local. It offers no cluster-wide
+reservation across multiple gateways.
+
 ## Diagnosis admission
 
 The writer reservation adds a nullable `trace_ids` field. An authenticated

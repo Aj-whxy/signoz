@@ -80,10 +80,11 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 		return nil, err
 	}
 	defer tx.Rollback()
-	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
+	fence, err := ingest.BeginProjectionWrite(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
 	}
+	enabled, generation := fence.State()
 	writer := projectionWriter{tx: tx}
 	if enabled && s.traceDeletionEnabled {
 		targets := make([]ingest.TraceProjectionTarget, 0, len(items))
@@ -94,7 +95,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 				})
 			}
 		}
-		writer.deletionLocks, err = ingest.LockTraceProjectionBatch(ctx, tx, s.cfg.TablePrefix, org, targets)
+		writer.deletionLocks, err = fence.LockTargets(ctx, org, targets)
 		if err != nil {
 			return nil, err
 		}
@@ -133,7 +134,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 		if err := writer.clearPublished(ctx, s.readModelTable("trace_sources"), org); err != nil {
 			return nil, err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := fence.Commit(ctx); err != nil {
 			return nil, err
 		}
 	}

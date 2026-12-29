@@ -1030,27 +1030,35 @@ func (s *oceanBaseStore) publishTraceProjection(ctx context.Context, org string,
 		return nil, err
 	}
 	defer tx.Rollback()
-	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
+	fence, err := ingest.BeginProjectionWrite(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
 	}
+	enabled, generation := fence.State()
 	if !enabled {
 		return readModelUnsupported("projection_maintenance_unavailable"), nil
 	}
-	receipt, err := s.publishTraceProjectionInTx(ctx, &projectionWriter{tx: tx}, org, p, generation)
+	writer := projectionWriter{tx: tx}
+	if s.traceDeletionEnabled && fence.Optimistic() && p.MaintenanceGeneration == generation {
+		writer.deletionLocks, err = fence.LockTargets(ctx, org, []ingest.TraceProjectionTarget{{SpaceID: p.SpaceID, AgentID: p.AgentUUID, TraceID: p.TraceID}})
+		if err != nil {
+			return nil, err
+		}
+	}
+	receipt, err := s.publishTraceProjectionInTx(ctx, &writer, org, p, generation)
 	if err != nil {
 		return nil, err
 	}
 	if receipt["published"] != true {
 		return receipt, nil
 	}
-	if err := tx.Commit(); err != nil {
+	if err := fence.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return receipt, nil
 }
 
-// The caller must hold the shared maintenance fence in this write transaction.
+// The caller must validate the maintenance fence in this write transaction.
 // Single and batch publication use the identical source scope/revision CAS.
 func (s *oceanBaseStore) publishTraceProjectionInTx(ctx context.Context, w *projectionWriter, org string, p traceProjection, generation int64, statisticsCapability ...bool) (map[string]any, error) {
 	if p.MaintenanceGeneration != generation {

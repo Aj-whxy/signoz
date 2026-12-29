@@ -47,16 +47,7 @@ type w1OwnedBodyHandler struct{ http.HandlerFunc }
 func (w1OwnedBodyHandler) RequestBodyOwnedByHandler() bool { return true }
 
 func acquireW1Admission(ctx context.Context) bool {
-	timer := time.NewTimer(w1AdmissionWait)
-	defer timer.Stop()
-	select {
-	case w1Admissions <- struct{}{}:
-		return true
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return false
-	}
+	return acquireW1Slot(ctx, w1Admissions)
 }
 
 func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
@@ -88,24 +79,26 @@ func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trace envelope exceeds its capacity", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if !acquireW1Admission(r.Context()) {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "native trace ingestion is busy", http.StatusTooManyRequests)
+	var admission w1Admission
+	if !admission.acquire(r) {
+		writeW1Busy(w)
 		return
 	}
-	defer func() { <-w1Admissions }()
+	defer admission.release()
 
 	ctx, cancel := context.WithTimeout(r.Context(), w1WorkBudget)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(deadline)
-	body, err := readBody(w, r, limit)
+	body, err := admission.read(w, r, limit)
 	if err != nil {
 		w.Header().Set("Connection", "close")
 		var tooLarge *http.MaxBytesError
 		var networkError net.Error
 		switch {
+		case errors.Is(err, errW1BulkBusy):
+			writeW1Busy(w)
 		case errors.As(err, &tooLarge):
 			http.Error(w, "trace envelope exceeds its capacity", http.StatusRequestEntityTooLarge)
 		case errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()):
@@ -136,13 +129,31 @@ func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid native trace envelope", http.StatusBadRequest)
 		return
 	}
+	// Classify before deduplication so repeats cannot bypass the bulk bound.
+	if admission.split && traces.SpanCount() > 1 && !admission.bulk() {
+		writeW1Busy(w)
+		return
+	}
 	plan, err := planW1TraceInput(ctx, traces, ep.cfg.OrgID)
 	if err != nil {
 		ep.logger.Error("plan native W1 trace writes", slog.String("error_type", fmt.Sprintf("%T", err)))
 		writeW1Failure(w)
 		return
 	}
-	if err := ep.writeW1Plan(ctx, &plan); err != nil {
+	if admission.split && plan.needsBulk() && !admission.bulk() {
+		writeW1Busy(w)
+		return
+	}
+	if !admission.ready() {
+		writeW1Busy(w)
+		return
+	}
+	err = ep.writeW1Plan(ctx, &plan)
+	if admission.split {
+		// A slow acknowledgement reader does not consume a write slot.
+		admission.release()
+	}
+	if err != nil {
 		// Some earlier chunks may already be durable. A successful partial
 		// receipt would incorrectly mark unresolved delivery as terminal.
 		ep.logger.Error("write native W1 traces", slog.String("error_type", fmt.Sprintf("%T", err)))

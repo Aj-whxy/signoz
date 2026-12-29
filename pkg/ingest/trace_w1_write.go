@@ -324,17 +324,28 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 		}
 		return rejected, nil
 	}
-	tx, err := ep.db.BeginTx(ctx, nil)
+	var opts *sql.TxOptions
+	if traceConcurrencyTrial() {
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := ep.db.BeginTx(ctx, opts)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	tracking, err := ep.lockTraceWriteMaintenance(ctx, tx)
+	fence, err := ep.beginW1Write(ctx, tx, chunk)
 	if err != nil {
 		return result, err
 	}
+	tracking, _ := fence.State()
 	key, prefix := group.key, ep.cfg.TablePrefix
 	versions := ep.deliveryVersions(true)
+	// prepareWrites locks every valid destination before checking delivery.
+	// This W1 chunk contains just one such Trace. Bind the shortcut to this
+	// READ COMMITTED transaction, never a log, legacy writer or packer.
+	if opts != nil && versions != nil && versions.packed && acceptsTraceDeletionID(key.TraceID) {
+		versions.snapshotTx = tx
+	}
 	values := make([][]any, len(chunk))
 	for i, row := range chunk {
 		values[i] = row.values
@@ -344,7 +355,7 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 	}
 	// Before acquiring the source lock, honor deletion gates, markers,
 	// evidence and revision floors in the same order as the legacy writer.
-	live, err := ep.traceDeletion.prepareWrites(ctx, tx, values, true, ep.cfg.OrgID, true, versions)
+	live, err := ep.traceDeletion.prepareWrites(ctx, tx, values, true, ep.cfg.OrgID, true, versions, fence.optimistic)
 	if errors.Is(err, errTraceDeletionInvalid) {
 		return rejectChunk(w1InvalidField)
 	}
@@ -442,14 +453,14 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 		// A row that predates receipt tracking may match the current value.
 		// Remember that successful version even if no raw update was required.
 		if len(applied) > 0 {
-			return result, tx.Commit()
+			return result, fence.Commit(ctx)
 		}
 		return result, nil
 	}
 	if err := ep.storeW1Rows(ctx, tx, group, state, changed, tracking, pending+result.rejected); err != nil {
 		return result, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := fence.Commit(ctx); err != nil {
 		return result, err
 	}
 	result.committed = true

@@ -49,10 +49,11 @@ func ensureRetrySchema(ctx context.Context, db *sql.DB, prefix string) error {
 // The mapper owns each row throughout prepareWrites. Use its address to
 // carry the pre-media fingerprint through filtering, never as the durable ID.
 type deliveryVersions struct {
-	table  string
-	signal int
-	packed bool
-	hashes map[*any]string
+	snapshotTx *sql.Tx
+	table      string
+	signal     int
+	packed     bool
+	hashes     map[*any]string
 }
 
 func (ep *endpoint) deliveryVersions(native bool) *deliveryVersions {

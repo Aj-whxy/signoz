@@ -120,13 +120,16 @@ func compareDeletionAgents(a, b deletionAgent) int {
 	return strings.Compare(a.Agent, b.Agent)
 }
 
-func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool, versions *deliveryVersions) ([][]any, error) {
+func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool, versions *deliveryVersions, optimistic bool) ([][]any, error) {
 	writes, err := parseTraceDeletionWrites(rows, native, configuredOrg)
 	if err != nil {
 		return nil, err
 	}
 	var agents []deletionAgent
 	for _, write := range writes {
+		if optimistic && (!w1 || !native || !write.agent.valid() || !acceptsTraceDeletionID(write.trace.TraceID) || len(write.refs) != 0 || write.unprovenTarget != "" || write.agent != writes[0].agent || write.trace != writes[0].trace) {
+			return nil, errTraceDeletionUnavailable
+		}
 		if write.agent.valid() {
 			agents = append(agents, write.agent)
 		}
@@ -137,7 +140,7 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	slices.SortFunc(agents, compareDeletionAgents)
 	fences := map[deletionAgent]traceFence{}
 	for _, agent := range slices.Compact(agents) {
-		fence, err := s.traceFence(ctx, tx, agent, true)
+		fence, err := s.traceFence(ctx, tx, agent, !optimistic)
 		if err != nil {
 			return nil, err
 		}
@@ -202,6 +205,19 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	state, err := s.lockTraceKeys(ctx, tx, keys)
 	if err != nil {
 		return nil, err
+	}
+	// begin and commit reserve even absent requested IDs through selectOwned.
+	// Under READ COMMITTED an active deletion that raced the initial filter
+	// is now visible. A later begin must wait for this Trace to commit. No
+	// Agent row lock may be taken after the ordered Trace locks.
+	if optimistic && len(writes) > 0 {
+		gate, err := s.traceFence(ctx, tx, writes[0].agent, false)
+		if err != nil {
+			return nil, err
+		}
+		if gate.blocks(writes[0].trace.TraceID) {
+			return nil, errTraceDeletionBusy
+		}
 	}
 	markers, err := s.readTraceMarkers(ctx, tx, keys)
 	if err != nil {
