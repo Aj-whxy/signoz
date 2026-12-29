@@ -161,5 +161,10 @@ func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, or
 	if err := decodeReadModelJSON(r, &body); err != nil {
 		return nil, err
 	}
+	if r.Header.Get("X-AIVision-Require-Dirty") == "1" {
+		for i := range body.Projections {
+			body.Projections[i].pendingOnly = true
+		}
+	}
 	return h.backend.publishTraceBatch(ctx, org, body.Projections)
 }

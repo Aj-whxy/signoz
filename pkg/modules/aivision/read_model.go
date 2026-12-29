@@ -34,6 +34,8 @@ func readModelRequestTimeout(action string, queryTimeout time.Duration) time.Dur
 }
 
 type traceProjection struct {
+	// Request metadata only. Never accept this flag from projection JSON.
+	pendingOnly           bool
 	ProjectionContext     string          `json:"projection_context"`
 	SpaceID               string          `json:"space_id"`
 	TraceID               string          `json:"trace_id"`
@@ -183,12 +185,29 @@ func (s *oceanBaseStore) readModelUnavailable() string {
 	return ""
 }
 
+// This optional deployment policy compares the publisher's declared summary
+// semantics, never opaque pricing-dependent context hashes. It is not auth.
+func projectionPublisherAllowed(r *http.Request) bool {
+	required := os.Getenv("SIGNOZ_AIVISION_PROJECTION_SEMANTICS")
+	if required == "" {
+		return true
+	}
+	values := r.Header.Values("X-AIVision-Projection-Semantics")
+	return len(values) == 1 && values[0] == required
+}
+
 func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 	org, ok := h.organization(w, r)
 	if !ok {
 		return
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/api/v1/ai-vision/traces/read-model/")
+	if action == "dirty" || action == "publish" || action == "batch-publish" {
+		if !projectionPublisherAllowed(r) {
+			writeJSON(w, http.StatusOK, readModelUnsupported("projection_semantics_mismatch"))
+			return
+		}
+	}
 	if action == "capabilities" {
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -342,6 +361,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			err = validateTraceProjection(p)
 		}
 		if err == nil {
+			p.pendingOnly = r.Header.Get("X-AIVision-Require-Dirty") == "1"
 			result, err = h.backend.publishTraceProjection(ctx, org, p)
 		}
 	case "backfill":
@@ -801,7 +821,14 @@ func (s *oceanBaseStore) publishTraceProjectionInTx(ctx context.Context, tx *sql
 	var revision int64
 	var sourceUser, sourceProduct string
 	var scopeValid bool
-	err := tx.QueryRowContext(ctx, "SELECT source_revision,user_id,agent_product,scope_valid FROM "+s.readModelTable("trace_sources")+" WHERE org_id=? AND space_id=? AND trace_id=? FOR UPDATE", org, p.SpaceID, p.TraceID).Scan(&revision, &sourceUser, &sourceProduct, &scopeValid)
+	columnsToLock := "source_revision,user_id,agent_product,scope_valid"
+	var dirty bool
+	dest := []any{&revision, &sourceUser, &sourceProduct, &scopeValid}
+	if p.pendingOnly {
+		columnsToLock += ",dirty"
+		dest = append(dest, &dirty)
+	}
+	err := tx.QueryRowContext(ctx, "SELECT "+columnsToLock+" FROM "+s.readModelTable("trace_sources")+" WHERE org_id=? AND space_id=? AND trace_id=? FOR UPDATE", org, p.SpaceID, p.TraceID).Scan(dest...)
 	if err == sql.ErrNoRows {
 		return readModelUnsupported("source_not_enrolled"), nil
 	}
@@ -813,6 +840,11 @@ func (s *oceanBaseStore) publishTraceProjectionInTx(ctx context.Context, tx *sql
 	}
 	if revision != p.SourceRevision {
 		return readModelUnsupported("source_revision_changed"), nil
+	}
+	// A peer may have finished this exact revision after discovery. Ordinary
+	// repair pages must still be able to update a clean source.
+	if p.pendingOnly && !dirty {
+		return readModelUnsupported("source_already_projected"), nil
 	}
 	scenes, _ := json.Marshal(p.SceneValues)
 	if p.SceneValues == nil {
