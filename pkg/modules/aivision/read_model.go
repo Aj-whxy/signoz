@@ -415,7 +415,15 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 				err = errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid required_topics version")
 				break
 			}
-			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing, requested)
+			options := dirtyPageOptions{requireTopics: requested}
+			if values, present := r.URL.Query()["pending_after_trace_id"]; present {
+				if len(values) != 1 || (values[0] != "" && !readModelTraceID.MatchString(values[0])) {
+					err = fmt.Errorf("invalid pending_after_trace_id")
+					break
+				}
+				options.pendingAfter = &values[0]
+			}
+			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing, options)
 		}
 	case "page":
 		allowed := map[string]bool{}
@@ -621,7 +629,13 @@ func (s *oceanBaseStore) traceSourceSnapshot(ctx context.Context, org, space, tr
 	}
 	return map[string]any{"supported": true, "source_user_id": sourceUser, "source_agent_product": sourceProduct, "scope_valid": scopeValid, "contract": "native-trace-source-v1", "trace_id": trace, "source_revision": revision, "maintenance_generation": generation, "span_count": count, "min_timestamp": strconv.FormatInt(min, 10), "max_timestamp": strconv.FormatInt(max, 10), "complete": true, "spans": rows}, nil
 }
-func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool, requireTopics ...bool) (any, error) {
+
+type dirtyPageOptions struct {
+	requireTopics bool
+	pendingAfter  *string
+}
+
+func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool, options ...dirtyPageOptions) (any, error) {
 	if requiredSupplement != "" && requiredSupplement != traceMetricsSupplementVersion {
 		return nil, fmt.Errorf("invalid required_supplement version")
 	}
@@ -670,7 +684,7 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		args = append(args, requiredSupplement)
 	}
 	topicsReady := false
-	if len(requireTopics) > 0 && requireTopics[0] {
+	if len(options) > 0 && options[0].requireTopics {
 		topicsReady, err = ingest.TraceProjectionTopicsReady(ctx, tx, s.cfg.TablePrefix)
 		if err != nil {
 			return nil, err
@@ -694,9 +708,23 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 	}
 	query += ") AND s.trace_id>? ORDER BY BINARY s.trace_id LIMIT ?"
 	args = append(args, after, limit+1)
-	rows, err := scanReadModelRows(ctx, tx, query, args...)
-	if err != nil {
-		return nil, err
+	// Both scans share the maintenance snapshot and capability checks.
+	// A pending page never advances the caller's independent repair cursor.
+	var rows []map[string]any
+	if len(options) > 0 && options[0].pendingAfter != nil {
+		pendingQuery := "SELECT trace_id,source_revision FROM " + s.readModelTable("trace_sources") +
+			" WHERE org_id=? AND space_id=? AND dirty=TRUE AND scope_valid=TRUE AND trace_id>? ORDER BY BINARY trace_id LIMIT ?"
+		rows, err = scanReadModelRows(ctx, tx, pendingQuery, org, space, *options[0].pendingAfter, limit+1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pending := len(rows) > 0
+	if !pending {
+		rows, err = scanReadModelRows(ctx, tx, query, args...)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -710,6 +738,9 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		cursor = fmt.Sprint(rows[len(rows)-1]["trace_id"])
 	}
 	result := map[string]any{"supported": true, "data": rows, "has_more": hasMore, "next_cursor": cursor}
+	if pending {
+		result["pending_only"] = true
+	}
 	if requiredSupplement != "" {
 		result["required_supplement"] = requiredSupplement
 	}

@@ -32,3 +32,19 @@ bisects on source_batch_payload_limit. A multi-trace read returning MySQL
 Single-trace, transaction start and commit errors propagate.
 Each retry takes its own repeatable-read snapshot and
 publication still checks the generation and source revision.
+
+## Pending revisions and repair sweeps
+
+On the authenticated read-model dirty endpoint, callers may send
+`pending_after_trace_id` alongside `after_trace_id`. An empty pending
+cursor starts a sweep. The server first looks for valid dirty sources
+in this organization and space after the pending cursor. A nonempty
+result carries `pending_only: true` and uses the pending cursor for
+ordering. The same page limit and capability checks apply.
+
+If that scan is empty, the server runs ordinary discovery from
+`after_trace_id` in the same transaction. A missing marker always means
+an ordinary page, including on older servers. Advance only the cursor
+for the returned page. Periodically omit the pending parameter to
+guarantee repair progress under sustained ingestion. Discovery does
+not claim sources or replace the publication generation and revision checks.
