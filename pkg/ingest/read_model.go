@@ -70,6 +70,8 @@ func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaExecutor
  session_billable_v1 TINYINT GENERATED ALWAYS AS (%s) STORED,
  PRIMARY KEY(org_id,space_id,trace_id),
  KEY idx_projection_agent_period(org_id,space_id,agent_uuid,start_ns),
+ KEY idx_projection_space_period(org_id,space_id,period),
+ KEY idx_projection_agent_uuid_period(org_id,space_id,agent_uuid,period),
  KEY idx_projection_agent_environment(org_id,space_id,environment,period),
  KEY idx_projection_agent_username(org_id,space_id,username,period)
  ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`, tableName(prefix, "trace_projections"), SessionTokenGeneratedValueExpr, SessionTokenGeneratedBillableExpr),
