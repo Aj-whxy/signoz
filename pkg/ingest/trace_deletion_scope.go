@@ -28,6 +28,19 @@ func (f traceFence) blocks(trace string) bool {
 	return found
 }
 
+func canonicalStoredTraceIDs(ids []string) bool {
+	canonical, err := canonicalDeletionIDs(ids)
+	return err == nil && slices.Equal(canonical, ids)
+}
+
+// All writers publish atomically. Unlike an OTLP envelope they cannot
+// safely admit only some of their inputs. An empty selection means unknown.
+func (f traceFence) conflicts(ids []string) bool {
+	return f.all || len(f.ids) > 0 && (len(ids) == 0 || slices.ContainsFunc(ids, f.blocks))
+}
+
+const maxTraceScopeBytes = 35001
+
 func (s traceDeletionStore) fenceForCommand(ctx context.Context, tx *sql.Tx, a deletionAgent, command string, locked bool) (traceFence, error) {
 	if command == "" {
 		return traceFence{}, nil
@@ -35,7 +48,6 @@ func (s traceDeletionStore) fenceForCommand(ctx context.Context, tx *sql.Tx, a d
 	// Newly written commands use compact canonical JSON (at most 35,001 bytes).
 	// Invalid, orphaned or non-active references retain the old closed gate.
 	closed := traceFence{all: true}
-	const maxBytes = 35001
 	query := "SELECT phase,LEFT(CAST(trace_ids AS BINARY),35002) FROM " + s.table(commandDeletionTable) + " WHERE " + deletionAgentWhere + " AND request_id=?"
 	if locked {
 		query += " FOR UPDATE"
@@ -50,11 +62,7 @@ func (s traceDeletionStore) fenceForCommand(ctx context.Context, tx *sql.Tx, a d
 		return closed, err
 	}
 	var ids []string
-	if (phase != "prepared" && phase != "committed") || len(raw) > maxBytes || json.Unmarshal(raw, &ids) != nil {
-		return closed, nil
-	}
-	canonical, err := canonicalDeletionIDs(ids)
-	if err != nil || !slices.Equal(canonical, ids) {
+	if (phase != "prepared" && phase != "committed") || len(raw) > maxTraceScopeBytes || json.Unmarshal(raw, &ids) != nil || !canonicalStoredTraceIDs(ids) {
 		return closed, nil
 	}
 	return traceFence{ids: ids}, nil

@@ -490,6 +490,12 @@ func w1NormalizedFacts(row []any) (string, uint64, error) {
 	if len(row) != 31 {
 		return "", 0, fmt.Errorf("unexpected normalized Span row shape")
 	}
+	return normalizedRowFacts(row)
+}
+
+// The byte accounting is used only for the W1 Span contract. The OTLP
+// receipt path shares the same length-framed encoding for traces and logs.
+func normalizedRowFacts(row []any) (string, uint64, error) {
 	hash := sha256.New()
 	var bytes uint64
 	var scratch [9]byte
@@ -512,7 +518,7 @@ func w1NormalizedFacts(row []any) (string, uint64, error) {
 			binary.BigEndian.PutUint64(scratch[1:], uint64(int64(field)))
 			_, _ = hash.Write(scratch[:])
 		default:
-			return "", 0, fmt.Errorf("unexpected normalized Span column %d", index)
+			return "", 0, fmt.Errorf("unexpected normalized OTLP column %d", index)
 		}
 	}
 	return hex.EncodeToString(hash.Sum(nil)), bytes, nil

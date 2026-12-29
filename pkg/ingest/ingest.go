@@ -81,6 +81,7 @@ type endpoint struct {
 	traceDeletion    *traceDeletionStore
 	traceDeletionKey string
 	invalidateW1     bool
+	traceRetry       bool
 	tracesTable      string
 	logsTable        string
 	metricsTable     string
@@ -102,6 +103,10 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		return err
 	}
 	w1 = w1 || cfg.TraceWriteIsolationEnabled
+	retry, err := traceRetryEnabled()
+	if err != nil {
+		return err
+	}
 	if cfg.TablePrefix == "" {
 		cfg.TablePrefix = defaultTablePrefix
 	}
@@ -135,6 +140,12 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		_ = db.Close()
 		return err
 	}
+	if retry {
+		if err := ensureRetrySchema(context.Background(), db, cfg.TablePrefix); err != nil {
+			_ = db.Close()
+			return err
+		}
+	}
 	if err := InitializeTracePageDimensions(context.Background(), db, cfg.TablePrefix); err != nil {
 		logger.Warn("trace page metadata unavailable; ingestion retained", "error", err)
 	}
@@ -167,6 +178,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		db:               db,
 		traceDeletion:    &traceDeletion,
 		invalidateW1:     invalidateW1,
+		traceRetry:       retry,
 		traceDeletionKey: os.Getenv("SIGNOZ_TRACE_DELETION_KEY"),
 		tracesTable:      spansTable(cfg.TablePrefix),
 		logsTable:        logsTable(cfg.TablePrefix),
@@ -263,6 +275,20 @@ func (ep *endpoint) handleTraces(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "decode otlp traces: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+	if ep.traceRetry {
+		// Match W1 before hashing. A client cannot supply restoration metadata.
+		// This decoded request is private to the handler.
+		resources := traces.ResourceSpans()
+		for i := 0; i < resources.Len(); i++ {
+			scopes := resources.At(i).ScopeSpans()
+			for j := 0; j < scopes.Len(); j++ {
+				spans := scopes.At(j).Spans()
+				for k := 0; k < spans.Len(); k++ {
+					spans.At(k).Attributes().Remove(MediaOriginalsAttribute)
+				}
+			}
+		}
 	}
 	rows, err := buildSpanRows(traces, ep.cfg.OrgID)
 	if err != nil {
@@ -370,7 +396,8 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	}
 	var retryErr error
 	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
-		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false)
+		versions := ep.deliveryVersions(table == ep.tracesTable)
+		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false, versions)
 		if err != nil {
 			if !IsTraceDeletionBusy(err) || len(rows) == 0 {
 				return err
@@ -379,6 +406,9 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		}
 		if len(rows) == 0 {
 			return nil
+		}
+		if err = versions.record(ctx, tx, rows); err != nil {
+			return err
 		}
 	}
 	if tracking {

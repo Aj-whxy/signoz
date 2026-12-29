@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -333,21 +334,33 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 		return result, err
 	}
 	key, prefix := group.key, ep.cfg.TablePrefix
+	versions := ep.deliveryVersions(true)
 	values := make([][]any, len(chunk))
 	for i, row := range chunk {
 		values[i] = row.values
+		if versions != nil {
+			versions.hashes[&row.values[0]] = row.candidate.signature
+		}
 	}
 	// Before acquiring the source lock, honor deletion gates, markers,
 	// evidence and revision floors in the same order as the legacy writer.
-	live, err := ep.traceDeletion.prepareWrites(ctx, tx, values, true, ep.cfg.OrgID, true)
+	live, err := ep.traceDeletion.prepareWrites(ctx, tx, values, true, ep.cfg.OrgID, true, versions)
 	if errors.Is(err, errTraceDeletionInvalid) {
 		return rejectChunk(w1InvalidField)
 	}
 	if err != nil {
 		return result, err
 	}
-	if len(live) != len(values) {
+	if versions != nil {
+		// The planner has already deduplicated W1 identities. Exclude only
+		// versions known to have committed, never a rejected or deleted row.
+		chunk = slices.DeleteFunc(chunk, func(row w1ChunkRow) bool { return versions.hashes[&row.values[0]] == "" })
+	}
+	if len(live) != len(chunk) {
 		return rejectChunk(w1Deleted)
+	}
+	if len(chunk) == 0 {
+		return result, nil
 	}
 	if tracking {
 		if err := LockTraceSource(ctx, tx, prefix, key.OrgID, key.SpaceID, key.TraceID); err != nil {
@@ -371,10 +384,14 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 			return rejectChunk(reason)
 		}
 	}
+	var applied [][]any
 	changed := make([]w1ChunkRow, 0, len(chunk))
 	for _, row := range chunk {
 		item := row.candidate
 		old := facts[item.id]
+		if versions != nil {
+			applied = append(applied, row.values)
+		}
 		if old.input == item.signature {
 			continue
 		}
@@ -410,12 +427,23 @@ func (ep *endpoint) writeW1Chunk(ctx context.Context, group *w1TraceGroup, chunk
 			return rejectChunk(reason)
 		}
 		if reason != "" {
+			if versions != nil {
+				applied = applied[:len(applied)-1]
+			}
 			result.reject(reason, item.occurrences)
 			continue
 		}
 		changed = append(changed, row)
 	}
+	if err := versions.record(ctx, tx, applied); err != nil {
+		return result, err
+	}
 	if len(changed) == 0 {
+		// A row that predates receipt tracking may match the current value.
+		// Remember that successful version even if no raw update was required.
+		if len(applied) > 0 {
+			return result, tx.Commit()
+		}
 		return result, nil
 	}
 	if err := ep.storeW1Rows(ctx, tx, group, state, changed, tracking, pending+result.rejected); err != nil {

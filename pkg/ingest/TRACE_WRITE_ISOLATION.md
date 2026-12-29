@@ -124,6 +124,55 @@ returns 429. A storage failure returns 503 with retry guidance even when
 other chunks have committed. Inspect the database after replay. The receipt
 does not establish a persistent producer sequence or exactly-once transport.
 
+## Opt-in replay protection
+
+Set `SIGNOZ_AIVISION_TRACE_RETRY_ENABLED=true` on **both** matching builds in
+an isolated trial. It is independent of W1. An empty setting or `false`
+keeps it off. Other values fail startup. Install the receiver first. Drain
+all older queue entries and avoid concurrent writers that bypass the ledger.
+No rows written before activation are backfilled into the receipt history.
+
+The Collector queues independent Trace IDs separately within one trusted
+scope. An HTTP 503 remains retryable. The fallback for ambiguous identities,
+shared log UIDs or excessive duplicated headers can still retry a whole
+scope. The receiver protects both replay paths. It compares the complete
+normalized row including trusted identity and signal before media projection.
+This ignores incoming restoration markers. Batch composition, JSON versus
+protobuf encoding and record order do not enter the receipt key for stable
+OTLP identities. Legacy position-derived IDs require stable positions.
+
+The receiver creates `<prefix>_otlp_applied_versions` on activation. It stores
+a signal discriminator and a 32-byte digest, with one primary key per accepted
+version and no raw identifiers or content. Lookups and inserts use at most
+200 keys per statement. Deletion and provenance checks precede replay
+filtering. If an upsert key is blocked, all versions of that key in the
+envelope wait together. Other keys can commit. An accepted version and its
+raw write, revision and derived write effects share one transaction. A replay
+does not dirty projections or restore an older accepted version. A database
+uniqueness race rolls back and returns a retryable error. Rejection counts
+still describe attempts. OTLP acceptance at the gateway remains asynchronous.
+
+The history has no automatic expiry, even on raw deletion. It is a replay
+tombstone without a reverse mapping. Budget the primary key, table overhead
+and replication per distinct version. Validate growth and retention policy
+before rollout. Do not prune history with older requests in flight. Disabling
+the option removes replay protection even if the table remains. The ledger
+cannot order distinct versions that have never committed, recover lost
+queue contents or distinguish a deliberate byte-identical restoration from
+a delayed retry. Use a new version attribute for an intentional restoration.
+Metrics do not use this table.
+
+## Diagnosis admission
+
+The writer reservation adds a nullable `trace_ids` field. An authenticated
+writer can submit up to 1,000 canonical IDs covering all inputs. Only complete,
+current, exclusively owned selections qualify for disjoint admission. Null,
+malformed or unproven scopes remain broad. A released writer cannot be
+reactivated. The active command's state carries the full requested ID set,
+including absent IDs. Check the request identity, phase and source identities
+before narrowing another service's fence. Writers and commands serialize
+their admission under the Agent lock in either arrival order.
+
 ## Verification
 
 Run from the SigNoz repository root. Use a dedicated disposable database
@@ -132,5 +181,5 @@ command. Integration tests create and drop tables with unique test prefixes.
 
 ```sh
 go test -count=1 ./pkg/ingest ./pkg/http/middleware ./pkg/apiserver/signozapiserver
-go test -count=1 ./pkg/ingest -run '^TestOceanBaseW1' -v
+go test -count=1 ./pkg/ingest -run '^TestOceanBase(W1|RetryIsolation|RetryAfterW1Throttle|TraceDeletionWriterIsolation|ScopedDeletionEnvelope)' -v
 ```

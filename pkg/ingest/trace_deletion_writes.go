@@ -120,7 +120,7 @@ func compareDeletionAgents(a, b deletionAgent) int {
 	return strings.Compare(a.Agent, b.Agent)
 }
 
-func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool) ([][]any, error) {
+func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool, versions *deliveryVersions) ([][]any, error) {
 	writes, err := parseTraceDeletionWrites(rows, native, configuredOrg)
 	if err != nil {
 		return nil, err
@@ -146,6 +146,25 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	// Preserve the original Agent-before-Trace lock order. Never create
 	// ownership or evidence for a row that will be retried.
 	var busy bool
+	// Logs can share a primary key across Trace IDs. Legacy Spans with the
+	// same key may also carry different evidence. Defer every version of
+	// a blocked key together so a replay cannot reverse their wire order.
+	var deferred map[deliveryKey]bool
+	deferKey := func(w traceDeletionWrite) {
+		if versions == nil {
+			return
+		}
+		if deferred == nil {
+			deferred = make(map[deliveryKey]bool)
+		}
+		deferred[w.deliveryKey(native)] = true
+	}
+	withoutDeferred := func(batch []traceDeletionWrite) []traceDeletionWrite {
+		if len(deferred) == 0 {
+			return batch
+		}
+		return slices.DeleteFunc(batch, func(w traceDeletionWrite) bool { return deferred[w.deliveryKey(native)] })
+	}
 	var keys []traceSourceKey
 	open := writes[:0]
 	for _, write := range writes {
@@ -158,9 +177,16 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 		}
 		if blocked {
 			busy = true
+			deferKey(write)
 			continue
 		}
 		open = append(open, write)
+	}
+	writes = withoutDeferred(open)
+	if busy && len(writes) == 0 {
+		return nil, errTraceDeletionBusy
+	}
+	for _, write := range writes {
 		if acceptsTraceDeletionID(write.trace.TraceID) {
 			keys = append(keys, write.trace)
 		}
@@ -171,10 +197,6 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			keys = append(keys, traceSourceKey{ref.Org, ref.Space, ref.Trace})
 		}
 	}
-	if busy && len(open) == 0 {
-		return nil, errTraceDeletionBusy
-	}
-	writes = open
 	slices.SortFunc(keys, compareSourceKeys)
 	keys = slices.Compact(keys)
 	state, err := s.lockTraceKeys(ctx, tx, keys)
@@ -185,30 +207,27 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	if err != nil {
 		return nil, err
 	}
-	var unseen []traceSourceKey
-	for _, key := range keys {
-		if state[key].SourceID == "" {
-			unseen = append(unseen, key)
-		}
-	}
-	retained, err := s.retainedTraceKeys(ctx, tx, unseen, w1)
-	if err != nil {
-		return nil, err
-	}
-	touched := map[traceSourceKey]bool{}
-	live := make([][]any, 0, len(rows))
-	accepted := make([]traceDeletionWrite, 0, len(rows))
+	// An unverified evidence target can introduce additional owners. Resolve
+	// their fences before creating any receipts or recording ownership.
+	open = writes[:0]
 rowsLoop:
 	for _, write := range writes {
-		owner, linked := state[write.trace]
-		if !linked {
-			live = append(live, write.row)
-			continue
-		}
 		marked := markers[write.trace]
 		if marked[write.agent.Agent] || write.agent.Agent == "" && len(marked) > 0 {
 			continue
 		}
+		stale := false
+		for _, ref := range write.refs {
+			src := state[traceSourceKey{ref.Org, ref.Space, ref.Trace}]
+			if src.SourceID != ref.Source || !slices.Contains(src.Owners, ref.Agent) {
+				stale = true
+				break
+			}
+		}
+		if stale {
+			continue
+		}
+
 		if write.unprovenTarget != "" {
 			key := traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget}
 			if len(markers[key]) > 0 {
@@ -226,19 +245,41 @@ rowsLoop:
 				}
 				if gate.blocks(key.TraceID) {
 					busy = true
+					deferKey(write)
 					continue rowsLoop
 				}
 			}
 		}
-		stale := false
-		for _, ref := range write.refs {
-			src := state[traceSourceKey{ref.Org, ref.Space, ref.Trace}]
-			if src.SourceID != ref.Source || !slices.Contains(src.Owners, ref.Agent) {
-				stale = true
-				break
-			}
+
+		open = append(open, write)
+	}
+	writes, err = versions.pending(ctx, tx, withoutDeferred(open))
+	if err != nil {
+		return nil, err
+	}
+	if len(writes) == 0 {
+		if busy {
+			return nil, errTraceDeletionBusy
 		}
-		if stale {
+		return nil, nil
+	}
+	var unseen []traceSourceKey
+	for _, key := range keys {
+		if state[key].SourceID == "" {
+			unseen = append(unseen, key)
+		}
+	}
+	retained, err := s.retainedTraceKeys(ctx, tx, unseen, w1)
+	if err != nil {
+		return nil, err
+	}
+	touched := map[traceSourceKey]bool{}
+	live := make([][]any, 0, len(rows))
+	accepted := make([]traceDeletionWrite, 0, len(rows))
+	for _, write := range writes {
+		owner, linked := state[write.trace]
+		if !linked {
+			live = append(live, write.row)
 			continue
 		}
 		changes := owner.SourceID == "" || native && !owner.Native || write.agent.Agent != "" && !slices.Contains(owner.Owners, write.agent.Agent) || !owner.Incomplete && (write.agent.Agent == "" || owner.Epoch != s.epoch || s.epoch == "")
