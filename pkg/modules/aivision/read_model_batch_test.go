@@ -250,9 +250,20 @@ func TestScheduledSQLProjectionPublication(t *testing.T) {
 						if i == 0 {
 							writes = append(writes, mock.ExpectPrepare(query).WillBeClosed())
 						}
-						writes[j].ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
+						if j == 4 {
+							args := anyArgs(38)
+							facts, err := parseTraceStatistics(p)
+							require.NoError(t, err)
+							require.Len(t, facts.Calls, 2)
+							for k, c := range facts.Calls {
+								args[19*k], args[19*k+1], args[19*k+2], args[19*k+3] = "org", p.SpaceID, p.TraceID, c.ID
+							}
+							writes[j].ExpectExec().WithArgs(args...).WillReturnResult(sqlmock.NewResult(0, 2))
+						} else {
+							writes[j].ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
+						}
 					}
-					writes[4].ExpectExec().WillReturnResult(sqlmock.NewResult(0, 1))
+
 				}
 				clear := mock.ExpectExec("UPDATE .* SET dirty=FALSE WHERE org_id=.*source_revision=.* OR .*source_revision=").WithArgs("org", a.SpaceID, a.TraceID, a.SourceRevision, c.SpaceID, c.TraceID, c.SourceRevision)
 				if failure == "clear" {

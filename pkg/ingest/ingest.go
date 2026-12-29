@@ -424,10 +424,8 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		}
 	}
 	if tracking {
-		for _, key := range traceSourceKeys(rows) {
-			if err := LockTraceSource(ctx, tx, ep.cfg.TablePrefix, key.OrgID, key.SpaceID, key.TraceID); err != nil {
-				return err
-			}
+		if err := lockTraceSources(ctx, tx, ep.cfg.TablePrefix, traceSourceKeys(rows)); err != nil {
+			return err
 		}
 	}
 	if table == ep.tracesTable && columns == spanInsertColumns {
@@ -443,14 +441,20 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 			return errors.WrapInternalf(err, errors.CodeInternal, "prepare trace media")
 		}
 	}
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+table+columns+upsert)
-	if err != nil {
-		return fmt.Errorf("prepare upsert for %s: %w", table, err)
-	}
-	defer stmt.Close()
-	for _, row := range rows {
-		if _, err := stmt.ExecContext(ctx, row...); err != nil {
-			return fmt.Errorf("upsert row into %s: %w", table, err)
+	if table == ep.tracesTable && columns == spanInsertColumns {
+		if err := insertSpanChunks(ctx, tx, table, rows); err != nil {
+			return err
+		}
+	} else {
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+table+columns+upsert)
+		if err != nil {
+			return fmt.Errorf("prepare upsert for %s: %w", table, err)
+		}
+		defer stmt.Close()
+		for _, row := range rows {
+			if _, err := stmt.ExecContext(ctx, row...); err != nil {
+				return fmt.Errorf("upsert row into %s: %w", table, err)
+			}
 		}
 	}
 	if tracking {
@@ -485,4 +489,42 @@ func (ep *endpoint) lockTraceWriteMaintenance(ctx context.Context, tx *sql.Tx) (
 		}
 	}
 	return tracking, nil
+}
+
+// Keep all chunks under the same maintenance, deletion and source locks.
+// Bound the statement size independently of the OTLP request limit.
+func insertSpanChunks(ctx context.Context, tx *sql.Tx, table string, rows [][]any) error {
+	columns, tuple, ok := strings.Cut(spanInsertColumns, " VALUES ")
+	if !ok {
+		return fmt.Errorf("invalid span insert template")
+	}
+	for len(rows) > 0 {
+		args := make([]any, 0, 31*min(len(rows), 64))
+		n, size := 0, 0
+		for n < len(rows) && n < 64 {
+			bytes := 0
+			for _, arg := range rows[n] {
+				switch v := arg.(type) {
+				case string:
+					bytes += len(v)
+				case []byte:
+					bytes += len(v)
+				default:
+					bytes += 16
+				}
+			}
+			if n > 0 && size+bytes > 1<<20 {
+				break
+			}
+			size += bytes
+			args = append(args, rows[n]...)
+			n++
+		}
+		query := "INSERT INTO " + table + columns + " VALUES " + tuple + strings.Repeat(","+tuple, n-1) + spanUpsert
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("upsert span chunk: %w", err)
+		}
+		rows = rows[n:]
+	}
+	return nil
 }

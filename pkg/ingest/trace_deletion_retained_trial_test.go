@@ -100,9 +100,25 @@ func TestTraceRetainedTrialKeepsOtherScans(t *testing.T) {
 			s := traceDeletionStore{prefix: "test"}
 			if len(tc.keys) != 0 {
 				mock.ExpectQuery("SELECT COUNT.*FROM information_schema.COLUMNS").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-				for i := 0; i < 5; i++ {
-					mock.ExpectQuery("SELECT DISTINCT BINARY org_id,BINARY space_id,BINARY trace_id FROM").WillReturnRows(sqlmock.NewRows([]string{"org", "space", "trace"}))
+				var args []driver.Value
+				pattern := "^"
+				for i, table := range []string{"traces", "logs", "trace_media", "trace_media_original", "trace_delete_evidence"} {
+					if i > 0 {
+						pattern += " UNION ALL "
+					}
+					pattern += "SELECT DISTINCT " + string(rune('0'+i)) + " AS source, BINARY org_id,BINARY space_id,BINARY trace_id FROM " + regexp.QuoteMeta(s.table(table)) + " WHERE "
+					pattern += regexp.QuoteMeta("(org_id,space_id,trace_id) IN (" + strings.TrimSuffix(strings.Repeat("(?,?,?),", len(tc.keys)), ",") + ")")
+					for _, k := range tc.keys {
+						args = append(args, k.OrgID, k.SpaceID, k.TraceID)
+					}
+					if tc.exact {
+						pattern += regexp.QuoteMeta(" AND (BINARY org_id,BINARY space_id,BINARY trace_id) IN ((BINARY ?,BINARY ?,BINARY ?))")
+						for _, k := range tc.keys {
+							args = append(args, k.OrgID, k.SpaceID, k.TraceID)
+						}
+					}
 				}
+				mock.ExpectQuery(pattern + "$").WithArgs(args...).WillReturnRows(sqlmock.NewRows([]string{"source", "org", "space", "trace"}))
 			}
 			var got map[traceSourceKey]bool
 			if tc.exact {

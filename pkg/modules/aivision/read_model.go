@@ -1057,9 +1057,16 @@ func (s *oceanBaseStore) publishTraceProjectionInTx(ctx context.Context, w *proj
 		return readModelUnsupported("maintenance_generation_changed"), nil
 	}
 	if s.traceDeletionEnabled {
-		allowed, err := ingest.TraceProjectionWriteAllowed(ctx, w.tx, s.cfg.TablePrefix, org, p.SpaceID, p.AgentUUID, p.TraceID, p.SourceRevision)
-		if err != nil {
-			return nil, err
+		var allowed bool
+		if w.deletionLocks != nil {
+			target := ingest.TraceProjectionTarget{SpaceID: p.SpaceID, AgentID: p.AgentUUID, TraceID: p.TraceID}
+			allowed = w.deletionLocks.Allows(w.tx, s.cfg.TablePrefix, org, target, p.SourceRevision)
+		} else {
+			var err error
+			allowed, err = ingest.TraceProjectionWriteAllowed(ctx, w.tx, s.cfg.TablePrefix, org, p.SpaceID, p.AgentUUID, p.TraceID, p.SourceRevision)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if !allowed {
 			return readModelUnsupported("trace_deletion_fence_changed"), nil

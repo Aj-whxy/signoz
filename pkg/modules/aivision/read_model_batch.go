@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
@@ -48,8 +50,14 @@ func (s *oceanBaseStore) publishTraceBatch(ctx context.Context, org string, item
 	// Earlier chunks may remain committed if a later chunk fails. Each chunk
 	// reacquires the fence and retains every per-Trace revision/scope CAS.
 	data := make([]any, 0, len(items))
-	for offset := 0; offset < len(items); offset += projectionPublishChunkLimit {
-		end := offset + projectionPublishChunkLimit
+	// On a high-latency connection, bound the time under the global fence.
+	// The configured size may only reduce the existing per-commit maximum.
+	chunk := projectionPublishChunkLimit
+	if size, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE")); err == nil && size > 0 && size < chunk {
+		chunk = size
+	}
+	for offset := 0; offset < len(items); offset += chunk {
+		end := offset + chunk
 		if end > len(items) {
 			end = len(items)
 		}
@@ -76,6 +84,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if err != nil {
 		return nil, err
 	}
+	writer := projectionWriter{tx: tx}
 	if enabled && s.traceDeletionEnabled {
 		targets := make([]ingest.TraceProjectionTarget, 0, len(items))
 		for _, p := range items {
@@ -85,7 +94,8 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 				})
 			}
 		}
-		if err := ingest.LockTraceProjectionBatch(ctx, tx, s.cfg.TablePrefix, org, targets); err != nil {
+		writer.deletionLocks, err = ingest.LockTraceProjectionBatch(ctx, tx, s.cfg.TablePrefix, org, targets)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -104,7 +114,6 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 			}
 		}
 	}
-	writer := projectionWriter{tx: tx}
 	if s.scheduledSQL && len(items) > 1 {
 		writer.stmts = make(map[string]*sql.Stmt)
 	}
@@ -159,9 +168,10 @@ func (s *oceanBaseStore) projectorStatisticsReady(ctx context.Context, tx *sql.T
 // chunks reuse statements. Tx.Commit and Tx.Rollback close every prepared
 // statement, including when publication fails partway through a chunk.
 type projectionWriter struct {
-	tx        *sql.Tx
-	stmts     map[string]*sql.Stmt
-	published []any
+	deletionLocks *ingest.TraceProjectionLocks
+	tx            *sql.Tx
+	stmts         map[string]*sql.Stmt
+	published     []any
 }
 
 func (w *projectionWriter) prepare(ctx context.Context, query string) (*sql.Stmt, error) {

@@ -99,6 +99,13 @@ Bytes include variable-width columns and the duplicate payload, measured
 after [media projection](TRACE_MEDIA.md) for stored rows. A separate 4 MiB
 check also applies to the mapped input before projection. The counter excludes
 physical indexes, separate media tables, projections and transport framing.
+Within one transaction, each run of new Spans uses paired raw and fact
+inserts with up to 64 rows and an estimated 1 MiB of combined arguments
+per pair. A larger admitted row runs on its own. Replacements retain exact
+single-row updates. A failed insert rolls back the entire transaction,
+including earlier pairs and retry receipts. Neither a pair boundary nor an
+individual replacement advances the write revision separately.
+
 A database packet must accommodate the statement and each bound value.
 Attachments and original fields above 7.5 MiB use transactional appends.
 Verify packet limits and statement timeouts on the selected engine.

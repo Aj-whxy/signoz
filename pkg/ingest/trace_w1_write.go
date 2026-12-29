@@ -481,33 +481,94 @@ func (s w1TraceState) freshBounds(rows []w1ChunkRow) (uint64, uint64, bool) {
 	return lo, hi, true
 }
 
+const (
+	w1InsertRows  = 64
+	w1InsertBytes = 1 << 20
+)
+
+// Bound the combined argument payload for a pair of INSERTs, independently
+// of the per-transaction W1 limits. A single admitted row can be larger.
+func w1ArgumentBytes(args []any) int {
+	n := 0
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			n += len(v)
+		case []byte:
+			n += len(v)
+		default:
+			n += 16
+		}
+	}
+	return n
+}
+
+// Start at a new row and stop before any replacement. Both tables use the
+// same boundaries and order. Neither statement is allowed to upsert.
+func (ep *endpoint) insertW1Batch(ctx context.Context, tx *sql.Tx, spanTable string, key traceSourceKey, rows []w1ChunkRow) (int, error) {
+	const factTuple = "(?,?,?,?,?,?,?)"
+	_, tuple, ok := strings.Cut(spanInsertColumns, " VALUES ")
+	if !ok {
+		return 0, fmt.Errorf("invalid span insert template")
+	}
+	limit := min(len(rows), w1InsertRows)
+	raw := make([]any, 0, 31*limit)
+	facts := make([]any, 0, 7*limit)
+	n, size := 0, 0
+	for _, row := range rows[:limit] {
+		if row.replace {
+			break
+		}
+		fact := []any{key.OrgID, key.SpaceID, key.TraceID, row.candidate.id, row.values[2], row.stored, row.candidate.signature}
+		next := w1ArgumentBytes(row.values) + w1ArgumentBytes(fact)
+		if n != 0 && size+next > w1InsertBytes {
+			break
+		}
+		raw = append(raw, row.values...)
+		facts = append(facts, fact...)
+		n++
+		size += next
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("missing new W1 span")
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO "+ep.tracesTable+spanInsertColumns+strings.Repeat(","+tuple, n-1), raw...); err != nil {
+		return 0, err
+	}
+	query := "INSERT INTO " + spanTable + " (org_id,space_id,trace_id,span_id,timestamp,normalized_bytes,input_sha256) VALUES " + factTuple + strings.Repeat(","+factTuple, n-1)
+	if _, err := tx.ExecContext(ctx, query, facts...); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // Plain INSERT and exact UPDATE keep a collation alias or unrelated UNIQUE
 // constraint from redirecting an upsert into somebody else's record.
 func (ep *endpoint) storeW1Rows(ctx context.Context, tx *sql.Tx, group *w1TraceGroup, state w1TraceState, rows []w1ChunkRow, tracking bool, rejected int) error {
 	key, owner := group.key, group.owner
 	prefix := ep.cfg.TablePrefix
 	spanTable := tableName(prefix, w1SpanTable)
-	for _, row := range rows {
-		values, item := row.values, row.candidate
-		if row.replace {
-			result, err := tx.ExecContext(ctx, "UPDATE "+ep.tracesTable+spanExactUpdateColumns, spanExactUpdateArgs(values)...)
-			if err := w1RequireOne(result, err); err != nil {
+	for pending := rows; len(pending) > 0; {
+		row := pending[0]
+		if !row.replace {
+			n, err := ep.insertW1Batch(ctx, tx, spanTable, key, pending)
+			if err != nil {
 				return err
 			}
-			result, err = tx.ExecContext(ctx, "UPDATE "+spanTable+" SET timestamp=?,normalized_bytes=?,input_sha256=? WHERE "+deletionTraceWhere+" AND span_id=?",
-				values[2], row.stored, item.signature, key.OrgID, key.SpaceID, key.TraceID, item.id)
-			if err := w1RequireOne(result, err); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO "+ep.tracesTable+spanInsertColumns, values...); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO "+spanTable+" (org_id,space_id,trace_id,span_id,timestamp,normalized_bytes,input_sha256) VALUES (?,?,?,?,?,?,?)",
-				key.OrgID, key.SpaceID, key.TraceID, item.id, values[2], row.stored, item.signature); err != nil {
-				return err
-			}
+			pending = pending[n:]
+			continue
 		}
+		values, item := row.values, row.candidate
+		result, err := tx.ExecContext(ctx, "UPDATE "+ep.tracesTable+spanExactUpdateColumns, spanExactUpdateArgs(values)...)
+		if err := w1RequireOne(result, err); err != nil {
+			return err
+		}
+		result, err = tx.ExecContext(ctx, "UPDATE "+spanTable+" SET timestamp=?,normalized_bytes=?,input_sha256=? WHERE "+deletionTraceWhere+" AND span_id=?",
+			values[2], row.stored, item.signature, key.OrgID, key.SpaceID, key.TraceID, item.id)
+		if err := w1RequireOne(result, err); err != nil {
+			return err
+		}
+		pending = pending[1:]
 	}
 	// Replacements can move either endpoint inwards. Resolve both from the
 	// narrow time index instead of aggregating attributes or full raw rows.
