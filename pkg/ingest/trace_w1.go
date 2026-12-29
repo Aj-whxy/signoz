@@ -79,6 +79,13 @@ func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trace envelope exceeds its capacity", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// Measure the receiver's entire budget, including admission. A sender
+	// can request timing but cannot select its own admission class.
+	var feedbackStart time.Time
+	if values := r.Header.Values("X-Signoz-W1-Feedback"); len(values) == 1 && values[0] == "1" &&
+		r.ContentLength > 0 && r.ContentLength <= w1SmallLimit {
+		feedbackStart = time.Now()
+	}
 	var admission w1Admission
 	if !admission.acquire(r) {
 		writeW1Busy(w)
@@ -148,6 +155,8 @@ func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
 		writeW1Busy(w)
 		return
 	}
+	feedback := !feedbackStart.IsZero() && admission.split && admission.slots == w1Admissions &&
+		int64(len(body)) == r.ContentLength && traces.SpanCount() == 1
 	err = ep.writeW1Plan(ctx, &plan)
 	if admission.split {
 		// A slow acknowledgement reader does not consume a write slot.
@@ -159,6 +168,10 @@ func (ep *endpoint) handleW1Traces(w http.ResponseWriter, r *http.Request) {
 		ep.logger.Error("write native W1 traces", slog.String("error_type", fmt.Sprintf("%T", err)))
 		writeW1Failure(w)
 		return
+	}
+	if feedback && plan.receipt.rejected == 0 {
+		us := max(1, time.Since(feedbackStart).Microseconds())
+		w.Header().Set("X-Signoz-W1-Service-Us", strconv.FormatInt(us, 10))
 	}
 	writeW1Receipt(w, isJSON, plan.receipt)
 }

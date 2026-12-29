@@ -321,6 +321,23 @@ connection use, shared pool contention and recovery under saturation before
 changing the default. Admission is process-local. It offers no cluster-wide
 reservation across multiple gateways.
 
+### Sender timing feedback
+
+During the concurrency trial an authenticated gateway can send a single
+`X-Signoz-W1-Feedback: 1` request header. For a successful ordinary
+single-Span delivery with a known, matching body length up to 64 KiB, the
+receiver returns `X-Signoz-W1-Service-Us` as a positive decimal count of
+microseconds. The interval starts before admission and includes reading,
+validation, storage and release of the slot. It ends before writing the
+response. It omits the network transit of the acknowledgement.
+
+The receiver classifies each delivery independently. The request header
+grants no priority or extra slots. Bulk work, partial rejections, errors
+and requests outside the trial receive no timing feedback. An exact replay
+can acknowledge a previously committed version. Use the OTLP response
+and native receipts for delivery checks, and the timing hint only for
+scheduling. Senders must tolerate absent or malformed timing headers.
+
 ## Diagnosis admission
 
 The writer reservation adds a nullable `trace_ids` field. An authenticated
