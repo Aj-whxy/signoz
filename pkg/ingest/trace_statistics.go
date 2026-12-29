@@ -99,7 +99,7 @@ func TraceStatisticsSchemaReady(ctx context.Context, db statisticsSchemaReader, 
 
 // An existing name is not proof of a usable typed schema. Check types,
 // precision, nullability and the exact primary key before trusting its values.
-func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+func statisticsColumnQuery(prefix string) (string, []any, int) {
 	type column struct {
 		name, kind               string
 		nullable                 bool
@@ -139,15 +139,49 @@ func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefi
 			predicates = append(predicates, predicate+")")
 		}
 	}
+	return "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND (" + strings.Join(predicates, " OR ") + ")", args, len(trace) + len(calls)
+}
+
+const statisticsPrimaryQuery = `SELECT COUNT(*) AS pk_count,COALESCE(SUM(CASE WHEN (SEQ_IN_INDEX=1 AND COLUMN_NAME='org_id') OR (SEQ_IN_INDEX=2 AND COLUMN_NAME='space_id') OR (SEQ_IN_INDEX=3 AND COLUMN_NAME='trace_id') OR (TABLE_NAME=? AND SEQ_IN_INDEX=4 AND COLUMN_NAME='observation_id') THEN 1 ELSE 0 END),0) AS pk_matches FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?) AND INDEX_NAME='PRIMARY'`
+
+// Publication holds the maintenance fence. Check the same schema, receipt
+// and primary keys in one round trip using the current transaction.
+func PublicationStatisticsReady(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
+	if !tablePrefixPattern.MatchString(prefix) {
+		return false, fmt.Errorf("invalid table prefix")
+	}
+	columns, values, expected := statisticsColumnQuery(prefix)
+	trace, calls := prefix+"_trace_statistics", prefix+"_call_statistics"
+	query := `SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?)),
+ (` + columns + `), k.pk_count,k.pk_matches,r.COLUMN_TYPE,r.EXTRA,r.GENERATION_EXPRESSION
+ FROM information_schema.COLUMNS r CROSS JOIN (` + statisticsPrimaryQuery + `) k
+ WHERE r.TABLE_SCHEMA=DATABASE() AND r.TABLE_NAME=? AND r.COLUMN_NAME=?`
+	args := append([]any{trace, calls}, values...)
+	args = append(args, calls, trace, calls, prefix+"_trace_projections", StatisticsReceiptColumn)
+	var tables, count, primary, matching int
+	var kind, extra string
+	var expression sql.NullString
+	err := tx.QueryRowContext(ctx, query, args...).Scan(&tables, &count, &primary, &matching, &kind, &extra, &expression)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return tables == 2 && count == expected && primary == 7 && matching == 7 && expression.Valid && statisticsReceiptMatches(kind, extra, expression.String), nil
+}
+
+func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+	columns, args, expected := statisticsColumnQuery(prefix)
 	var count int
-	if e := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("+strings.Join(predicates, " OR ")+")", args...).Scan(&count); e != nil {
+	if e := db.QueryRowContext(ctx, columns, args...).Scan(&count); e != nil {
 		return false, e
 	}
-	if count != len(trace)+len(calls) {
+	if count != expected {
 		return false, nil
 	}
 	var primary, matching int
-	query := `SELECT COUNT(*),COALESCE(SUM(CASE WHEN (SEQ_IN_INDEX=1 AND COLUMN_NAME='org_id') OR (SEQ_IN_INDEX=2 AND COLUMN_NAME='space_id') OR (SEQ_IN_INDEX=3 AND COLUMN_NAME='trace_id') OR (TABLE_NAME=? AND SEQ_IN_INDEX=4 AND COLUMN_NAME='observation_id') THEN 1 ELSE 0 END),0) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?) AND INDEX_NAME='PRIMARY'`
+	query := statisticsPrimaryQuery
 	if e := db.QueryRowContext(ctx, query, prefix+"_call_statistics", prefix+"_trace_statistics", prefix+"_call_statistics").Scan(&primary, &matching); e != nil {
 		return false, e
 	}

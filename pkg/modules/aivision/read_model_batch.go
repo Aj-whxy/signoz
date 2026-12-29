@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
@@ -24,6 +26,12 @@ func (s *oceanBaseStore) traceSourceBatch(ctx context.Context, org, space string
 			return nil, fmt.Errorf("invalid or duplicate source batch Trace ID")
 		}
 		seen[id] = true
+	}
+	// The managed projector already bisects batches exceeding its payload
+	// budget. Apply the remote row-count bound before fetching any payload;
+	// each accepted subset uses its own repeatable-read snapshot.
+	if limit, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE")); err == nil && limit > 0 && len(ids) > limit {
+		return readModelUnsupported("source_batch_payload_limit"), nil
 	}
 	return s.snapshotTraceBatch(ctx, org, space, ids)
 }
@@ -46,8 +54,14 @@ func (s *oceanBaseStore) publishTraceBatch(ctx context.Context, org string, item
 	// Earlier chunks may remain committed if a later chunk fails. Each chunk
 	// reacquires the fence and retains every per-Trace revision/scope CAS.
 	data := make([]any, 0, len(items))
-	for offset := 0; offset < len(items); offset += projectionPublishChunkLimit {
-		end := offset + projectionPublishChunkLimit
+	// On a high-latency connection, bound the time under the global fence.
+	// The configured size may only reduce the existing per-commit maximum.
+	chunk := projectionPublishChunkLimit
+	if size, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE")); err == nil && size > 0 && size < chunk {
+		chunk = size
+	}
+	for offset := 0; offset < len(items); offset += chunk {
+		end := offset + chunk
 		if end > len(items) {
 			end = len(items)
 		}
@@ -65,6 +79,11 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if len(items) < 1 || len(items) > projectionPublishChunkLimit {
 		return nil, fmt.Errorf("invalid publication chunk count")
 	}
+	release, err := ingest.AdmitProjectionWriter(ctx, "publish")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := s.beginReadModel(ctx, false)
 	if err != nil {
 		return nil, err
@@ -93,7 +112,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if enabled {
 		for _, item := range items {
 			if bytes.Contains(item.Row, []byte(`"_statistics"`)) {
-				ready, e := ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+				ready, e := ingest.PublicationStatisticsReady(ctx, tx, s.cfg.TablePrefix)
 				if e != nil {
 					return nil, e
 				}

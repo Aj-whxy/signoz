@@ -53,7 +53,7 @@ func TestStatisticsPublicationFailureRollsBackCanonicalAndContributions(t *testi
 	expectProjectionMaintenance(mock, true, true)
 	expectPublicationSource(mock, p, 1)
 	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnResult(sqlmock.NewResult(0, 1))
-	expectStatisticsReady(mock)
+	expectPublicationStatisticsReady(mock)
 	mock.ExpectExec("DELETE FROM .*call_statistics").WillReturnResult(sqlmock.NewResult(0, 7))
 	mock.ExpectExec("DELETE FROM .*trace_statistics").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO .*trace_statistics").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -100,7 +100,7 @@ func TestStatisticsIneligibleReceiptPersistsWithoutPoisoningBase(t *testing.T) {
 	expectProjectionMaintenance(mock, true, true)
 	expectPublicationSource(mock, p, 1)
 	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnResult(sqlmock.NewResult(0, 1))
-	expectStatisticsReady(mock)
+	expectPublicationStatisticsReady(mock)
 	mock.ExpectExec("DELETE FROM .*call_statistics").WithArgs("org", p.SpaceID, p.TraceID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("DELETE FROM .*trace_statistics").WithArgs("org", p.SpaceID, p.TraceID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO .*trace_statistics").WithArgs("org", p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, strings.Repeat("a", 64), false, int64(2), int64(1), int64(1), 2.0, 0).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -110,4 +110,8 @@ func TestStatisticsIneligibleReceiptPersistsWithoutPoisoningBase(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, true, result.(map[string]any)["published"])
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func expectPublicationStatisticsReady(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery("information_schema.TABLES").WillReturnRows(sqlmock.NewRows([]string{"tables", "columns", "keys", "matches", "kind", "extra", "expr"}).AddRow(2, 31, 7, 7, "char(64)", "STORED GENERATED", "JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._statistics.receipt'))"))
 }

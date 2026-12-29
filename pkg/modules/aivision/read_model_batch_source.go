@@ -2,11 +2,14 @@ package aivision
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
+	"github.com/go-sql-driver/mysql"
 )
 
 type batchTraceSource struct {
@@ -20,12 +23,21 @@ type batchTraceSource struct {
 	wireBytes          int
 }
 
-func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space string, ids []string) (any, error) {
+func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space string, ids []string) (response any, err error) {
 	tx, err := s.beginReadModel(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	// Only a failed read that rolled back cleanly can request bisection.
+	// Begin failures bypass this defer and commit failures leave the tx done.
+	defer func() {
+		rollbackErr := tx.Rollback()
+		var dbErr *mysql.MySQLError
+		if rollbackErr == nil && len(ids) > 1 && ctx.Err() == nil && errors.As(err, &dbErr) && dbErr.Number == 4012 {
+			slog.Warn("splitting timed out OceanBase snapshot", "count", len(ids), "code", dbErr.Number)
+			response, err = readModelUnsupported("source_batch_payload_limit"), nil
+		}
+	}()
 	enabled, generation, err := ingest.ReadProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err

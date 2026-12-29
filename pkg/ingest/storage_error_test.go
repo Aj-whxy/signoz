@@ -31,6 +31,7 @@ func TestOTLPStorageFailureRetryClassification(t *testing.T) {
 			{"deadlock", &mysql.MySQLError{Number: 1213}, 503},
 			{"wrapped deadline", fmt.Errorf("storage: %w", context.DeadlineExceeded), 500},
 			{"bad connection before transaction", driver.ErrBadConn, 500},
+			{"invalid connection before transaction", mysql.ErrInvalidConn, 503},
 			{"canceled request", context.Canceled, 500},
 			{"invalid data", &mysql.MySQLError{Number: 1406}, 500},
 			{"permission denied", &mysql.MySQLError{Number: 1142}, 500},
@@ -117,4 +118,11 @@ func TestOTLPInvalidDataDoesNotBecomeRetryable(t *testing.T) {
 		require.Equal(t, 400, w.Code)
 		require.Empty(t, w.Header().Get("Retry-After"))
 	}
+}
+
+func TestInvalidConnectionOutsideBeginRemainsAmbiguous(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeStorageError(w, "insert traces", fmt.Errorf("commit: %w", mysql.ErrInvalidConn))
+	require.Equal(t, 500, w.Code)
+	require.Empty(t, w.Header().Get("Retry-After"))
 }

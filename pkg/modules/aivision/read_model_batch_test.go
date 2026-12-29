@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -170,4 +171,81 @@ func TestProjectionSourceBatchDatabaseFailureIsNotPartialSuccess(t *testing.T) {
 	require.ErrorContains(t, e, "permission denied")
 	require.Nil(t, result)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRemoteSnapshotAdmissionSplitsBeforeStartingTransaction(t *testing.T) {
+	t.Setenv("SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE", "8")
+	store := &oceanBaseStore{}
+	ids := []string{"abc", "abd", "abe", "abf", "ac0", "ac1", "ac2", "ac3", "ac4"}
+	got, err := store.traceSourceBatch(context.Background(), "org", "space", ids)
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("source_batch_payload_limit"), got)
+	ids[8] = ids[0]
+	_, err = store.traceSourceBatch(context.Background(), "org", "space", ids)
+	require.Error(t, err)
+}
+
+func TestRemoteSnapshotTimeoutBisection(t *testing.T) {
+	t.Setenv("SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE", "8")
+	for _, tc := range []struct {
+		n     int
+		code  uint16
+		split bool
+	}{{2, 4012, true}, {1, 4012, false}, {2, 1205, false}} {
+		db, mock, e := sqlmock.New()
+		require.NoError(t, e)
+		store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT enabled,generation,schema_version").WillReturnError(&mysql.MySQLError{Number: tc.code})
+		mock.ExpectRollback()
+		result, e := store.traceSourceBatch(context.Background(), "org", "space", []string{"abc", "abd"}[:tc.n])
+		if tc.split {
+			require.NoError(t, e)
+			require.Equal(t, readModelUnsupported("source_batch_payload_limit"), result)
+		} else {
+			require.Error(t, e)
+			require.Nil(t, result)
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+		db.Close()
+	}
+}
+
+func TestSnapshotTimeoutRequiresSuccessfulReadRollback(t *testing.T) {
+	for _, stage := range []string{"begin", "rollback", "commit", "wrapped read"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("SIGNOZ_AIVISION_SNAPSHOT_CHUNK_SIZE", "2")
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			timeout := &mysql.MySQLError{Number: 4012}
+			begin := mock.ExpectBegin()
+			if stage == "begin" {
+				begin.WillReturnError(timeout)
+			} else {
+				expectProjectionMaintenance(mock, true, false)
+				query := mock.ExpectQuery("SELECT trace_id,source_revision")
+				if stage == "commit" {
+					query.WillReturnRows(sqlmock.NewRows([]string{"trace_id"}))
+					mock.ExpectCommit().WillReturnError(timeout)
+				} else {
+					query.WillReturnError(fmt.Errorf("read: %w", timeout))
+					rollback := mock.ExpectRollback()
+					if stage == "rollback" {
+						rollback.WillReturnError(fmt.Errorf("rollback failed"))
+					}
+				}
+			}
+			result, err := store.traceSourceBatch(t.Context(), "org", "space", []string{"abc", "abd"})
+			if stage == "wrapped read" {
+				require.NoError(t, err)
+				require.Equal(t, readModelUnsupported("source_batch_payload_limit"), result)
+			} else {
+				require.ErrorIs(t, err, timeout)
+				require.Nil(t, result)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
