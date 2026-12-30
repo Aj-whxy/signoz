@@ -208,6 +208,17 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	pendingOnly := false
+	if action == "publish" || action == "batch-publish" {
+		values := r.Header.Values("X-AIVision-Require-Dirty")
+		if len(values) > 0 {
+			if len(values) != 1 || values[0] != "1" {
+				writeAPIError(w, http.StatusBadRequest, "bad_data", "X-AIVision-Require-Dirty must be omitted or supplied once as 1")
+				return
+			}
+			pendingOnly = true
+		}
+	}
 	if action == "capabilities" {
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -291,7 +302,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, method)
 			return
 		}
-		result, err = h.projectionBatchAction(r, ctx, org, action)
+		result, err = h.projectionBatchAction(r, ctx, org, action, pendingOnly)
 	case "window", "metrics-window":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -361,7 +372,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			err = validateTraceProjection(p)
 		}
 		if err == nil {
-			p.pendingOnly = r.Header.Get("X-AIVision-Require-Dirty") == "1"
+			p.pendingOnly = pendingOnly
 			result, err = h.backend.publishTraceProjection(ctx, org, p)
 		}
 	case "backfill":
@@ -733,7 +744,7 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 	var rows []map[string]any
 	if len(options) > 0 && options[0].pendingAfter != nil {
 		pendingQuery := "SELECT trace_id,source_revision FROM " + s.readModelTable("trace_sources") +
-			" WHERE org_id=? AND space_id=? AND dirty=TRUE AND scope_valid=TRUE AND trace_id>? ORDER BY BINARY trace_id LIMIT ?"
+			" WHERE org_id=? AND space_id=? AND dirty=TRUE AND scope_valid=TRUE AND trace_id>? ORDER BY trace_id LIMIT ?"
 		rows, err = scanReadModelRows(ctx, tx, pendingQuery, org, space, *options[0].pendingAfter, limit+1)
 		if err != nil {
 			return nil, err

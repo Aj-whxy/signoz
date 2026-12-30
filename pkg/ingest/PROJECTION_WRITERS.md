@@ -53,6 +53,8 @@ not claim sources or replace the publication generation and revision checks.
 
 For pages explicitly marked `pending_only`, send
 `X-AIVision-Require-Dirty: 1` on both batch and single publication.
+Repeated fields, comma-separated lists, empty values and values other than
+`1` return HTTP 400 before publication on upgraded servers.
 An upgraded server rechecks dirty under the existing scoped source lock
 after checking the maintenance generation, identity and revision. A clean
 source returns the per-item conflict `source_already_projected` without

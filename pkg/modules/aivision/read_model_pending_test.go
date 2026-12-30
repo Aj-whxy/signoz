@@ -24,7 +24,7 @@ func TestPendingCursorSelectsOneScopedPageOrResumesRepair(t *testing.T) {
 			if pending {
 				rows.AddRow("ac", 3).AddRow("ad", 2)
 			}
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT trace_id,source_revision FROM `test_trace_sources` WHERE org_id=? AND space_id=? AND dirty=TRUE AND scope_valid=TRUE AND trace_id>? ORDER BY BINARY trace_id LIMIT ?")).
+			mock.ExpectQuery(regexp.QuoteMeta("SELECT trace_id,source_revision FROM `test_trace_sources` WHERE org_id=? AND space_id=? AND dirty=TRUE AND scope_valid=TRUE AND trace_id>? ORDER BY trace_id LIMIT ?")).
 				WithArgs(supplementTestOrg, "space", after, 2).WillReturnRows(rows)
 			if !pending {
 				mock.ExpectQuery("SELECT s.trace_id,s.source_revision .*LEFT JOIN .*projection_context.*ORDER BY BINARY s.trace_id").

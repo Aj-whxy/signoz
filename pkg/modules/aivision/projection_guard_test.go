@@ -92,3 +92,21 @@ func TestPendingPublicationRechecksDirtyUnderSourceLockAndAllowsRepair(t *testin
 		}
 	}
 }
+
+func TestPublicationRejectsAmbiguousDirtyHeaderBeforeSQL(t *testing.T) {
+	t.Setenv("SIGNOZ_AIVISION_PROJECTION_SEMANTICS", "")
+	h := &handler{cfg: config{Enabled: true}}
+	for _, action := range []string{"publish", "batch-publish"} {
+		for _, values := range [][]string{{"1, 1"}, {"1", "1"}, {"0", "1"}, {"1", "0"}, {"0"}, {""}} {
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/ai-vision/traces/read-model/"+action, nil)
+			for _, value := range values {
+				r.Header.Add("X-AIVision-Require-Dirty", value)
+			}
+			r = r.WithContext(authtypes.NewContextWithClaims(r.Context(), authtypes.Claims{OrgID: supplementTestOrg}))
+			w := httptest.NewRecorder()
+			h.ReadModel(w, r)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Body.String(), "X-AIVision-Require-Dirty")
+		}
+	}
+}
