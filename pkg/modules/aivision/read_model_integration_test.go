@@ -160,7 +160,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 			return result.(map[string]any)
 		}
 		dirty := func() []map[string]any {
-			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, true)
+			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, dirtyPageOptions{requireTopics: true})
 			require.NoError(t, err)
 			return result.(map[string]any)["data"].([]map[string]any)
 		}

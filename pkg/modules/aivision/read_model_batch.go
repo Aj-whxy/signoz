@@ -141,7 +141,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	return data, nil
 }
 
-func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
+func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, org, action string, pendingOnly bool) (any, error) {
 	if action == "batch-snapshot" {
 		q := r.URL.Query()
 		for key, values := range q {
@@ -160,6 +160,11 @@ func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, or
 	}
 	if err := decodeReadModelJSON(r, &body); err != nil {
 		return nil, err
+	}
+	if pendingOnly {
+		for i := range body.Projections {
+			body.Projections[i].pendingOnly = true
+		}
 	}
 	return h.backend.publishTraceBatch(ctx, org, body.Projections)
 }
