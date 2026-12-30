@@ -79,7 +79,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if len(items) < 1 || len(items) > projectionPublishChunkLimit {
 		return nil, fmt.Errorf("invalid publication chunk count")
 	}
-	release, err := ingest.AdmitProjectionWriter(ctx, "publish")
+	release, err := ingest.AdmitProjectionWriter(ctx, s.logger, "publish")
 	if err != nil {
 		return nil, err
 	}

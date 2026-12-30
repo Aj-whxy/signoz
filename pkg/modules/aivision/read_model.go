@@ -722,7 +722,7 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 	return result, nil
 }
 func (s *oceanBaseStore) publishTraceProjection(ctx context.Context, org string, p traceProjection) (any, error) {
-	release, err := ingest.AdmitProjectionWriter(ctx, "publish")
+	release, err := ingest.AdmitProjectionWriter(ctx, s.logger, "publish")
 	if err != nil {
 		return nil, err
 	}
@@ -895,7 +895,7 @@ func (s *oceanBaseStore) backfillTraceSources(ctx context.Context, org, space st
 
 func (s *oceanBaseStore) backfillTraceSourceChunk(ctx context.Context, org, space string, generation int64, limit int) (traceBackfillProgress, string, error) {
 	progress := traceBackfillProgress{generation: generation}
-	release, err := ingest.AdmitProjectionWriter(ctx, "backfill")
+	release, err := ingest.AdmitProjectionWriter(ctx, s.logger, "backfill")
 	if err != nil {
 		return progress, "", err
 	}

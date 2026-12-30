@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
@@ -230,10 +231,10 @@ func TestSnapshotTimeoutRequiresSuccessfulReadRollback(t *testing.T) {
 					query.WillReturnRows(sqlmock.NewRows([]string{"trace_id"}))
 					mock.ExpectCommit().WillReturnError(timeout)
 				} else {
-					query.WillReturnError(fmt.Errorf("read: %w", timeout))
+					query.WillReturnError(errors.WrapInternalf(timeout, errors.CodeInternal, "read"))
 					rollback := mock.ExpectRollback()
 					if stage == "rollback" {
-						rollback.WillReturnError(fmt.Errorf("rollback failed"))
+						rollback.WillReturnError(errors.NewInternalf(errors.CodeInternal, "rollback failed"))
 					}
 				}
 			}
