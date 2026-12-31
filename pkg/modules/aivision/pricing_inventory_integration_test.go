@@ -552,7 +552,10 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 					}
 					if detail["traceId"] == traceB {
 						require.False(t, projected, "projected traceB must not fall back to raw on [T, U)")
-						require.NotContains(t, detail, "contextSpans")
+						emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
 					}
 				}
 				require.True(t, foundA)
@@ -593,7 +596,14 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 						require.EqualValues(t, 0, m3["contextSpanCount"])
 						require.EqualValues(t, 2, m3["traceCount"])
 						require.EqualValues(t, 3, m3["spanCount"])
-						require.Len(t, m3["raw"].([]map[string]any), 2)
+						raw3 := m3["raw"].([]map[string]any)
+						require.Len(t, raw3, 2)
+						for _, detail := range raw3 {
+							emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+							require.True(t, ok)
+							require.NotNil(t, emptyCtx)
+							require.Empty(t, emptyCtx)
+						}
 					}
 				} else {
 					meta3 := m3["meta"].(map[string]any)
@@ -613,7 +623,14 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 						require.EqualValues(t, 2, meta3["rawTraceCount"])
 						require.EqualValues(t, 3, meta3["rawSpanCount"])
 						require.Empty(t, m3["rows"].([]map[string]any))
-						require.Len(t, m3["raw"].([]map[string]any), 2)
+						raw3 := m3["raw"].([]map[string]any)
+						require.Len(t, raw3, 2)
+						for _, detail := range raw3 {
+							emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+							require.True(t, ok)
+							require.NotNil(t, emptyCtx)
+							require.Empty(t, emptyCtx)
+						}
 					}
 				}
 
@@ -639,7 +656,12 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 						require.EqualValues(t, 0, m4["contextSpanCount"])
 						require.EqualValues(t, 1, m4["traceCount"])
 						require.EqualValues(t, 1, m4["spanCount"])
-						require.Len(t, m4["raw"].([]map[string]any), 1)
+						raw4 := m4["raw"].([]map[string]any)
+						require.Len(t, raw4, 1)
+						emptyCtx, ok := raw4[0]["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
 					}
 				} else {
 					meta4 := m4["meta"].(map[string]any)
@@ -664,6 +686,10 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 						raw4 := m4["raw"].([]map[string]any)
 						require.Len(t, raw4, 1)
 						require.Equal(t, traceB, raw4[0]["traceId"])
+						emptyCtx, ok := raw4[0]["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
 					}
 				}
 			})
@@ -776,7 +802,10 @@ func TestPricingContextCrossBoundaryWindows(t *testing.T) {
 						require.Equal(t, "execute_tool", attrs["gen_ai.operation.name"])
 						require.NotContains(t, attrs, "gen_ai.tool.call.arguments")
 					} else if detail["traceId"] == traceIndep {
-						require.NotContains(t, detail, "contextSpans")
+						emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
 					}
 				}
 				require.True(t, foundTool)

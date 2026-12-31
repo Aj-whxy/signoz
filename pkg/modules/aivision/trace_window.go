@@ -149,7 +149,7 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 				}
 				return result, nil
 			}
-			if !errors.Is(err, errPricingFallback) {
+			if !errors.Is(err, errPricingFallback) && (p.PricingContext || !errors.Is(err, errTraceWindowPayloadBudget)) {
 				return nil, err
 			}
 		}

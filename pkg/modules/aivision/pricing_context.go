@@ -265,6 +265,9 @@ func (s *oceanBaseStore) attachPricingContext(
 		if !ok || traceID == "" || byTrace[traceID] != nil {
 			return 0, errors.New("duplicate or missing raw trace identity for pricing context")
 		}
+		if err := wireBudget.addContextGroup(); err != nil {
+			return 0, err
+		}
 		byTrace[traceID] = detail
 		traceIDs = append(traceIDs, traceID)
 		spanSet := map[string]bool{}
@@ -336,6 +339,9 @@ func (s *oceanBaseStore) attachPricingContext(
 		}
 	}
 	if len(crossingIDs) == 0 {
+		for _, detail := range details {
+			detail["contextSpans"] = []map[string]any{}
+		}
 		return 0, nil
 	}
 	sort.Strings(crossingIDs)
@@ -382,9 +388,6 @@ func (s *oceanBaseStore) attachPricingContext(
 				return err
 			}
 			if attached[id] == nil {
-				if err := wireBudget.addContextGroup(); err != nil {
-					return err
-				}
 				attached[id] = make([]map[string]any, 0, expectedCounts[id])
 			}
 			if err := wireBudget.addRow(ctxSpan); err != nil {
@@ -408,7 +411,14 @@ func (s *oceanBaseStore) attachPricingContext(
 		if int64(len(attached[id])) != expectedCounts[id] {
 			return 0, errors.New("incomplete pricing context trace")
 		}
-		byTrace[id]["contextSpans"] = attached[id]
+	}
+	for _, detail := range details {
+		id := detail["traceId"].(string)
+		if spans, ok := attached[id]; ok {
+			detail["contextSpans"] = spans
+		} else {
+			detail["contextSpans"] = []map[string]any{}
+		}
 	}
 	return totalLoaded, nil
 }

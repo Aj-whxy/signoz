@@ -340,13 +340,16 @@ func TestPricingContextSymmetricWindowsCrossTraceSpanReuseAndExclusiveUpperBound
 				for _, sp := range detail["spans"].([]map[string]any) {
 					gotInWindow[id] = append(gotInWindow[id], sp["span_id"].(string))
 				}
-				if rawCtx, ok := detail["contextSpans"]; ok {
-					for _, sp := range rawCtx.([]map[string]any) {
-						gotContext[id] = append(gotContext[id], sp["span_id"].(string))
-						attrs := sp["attributes"].(map[string]any)
-						require.NotContains(t, attrs, "gen_ai.input.messages")
-						require.NotContains(t, attrs, "gen_ai.output.messages")
-					}
+				rawCtx, ok := detail["contextSpans"]
+				require.True(t, ok, "verified raw trace %s must include explicit contextSpans array", id)
+				ctxSpans, ok := rawCtx.([]map[string]any)
+				require.True(t, ok)
+				require.NotNil(t, ctxSpans)
+				for _, sp := range ctxSpans {
+					gotContext[id] = append(gotContext[id], sp["span_id"].(string))
+					attrs := sp["attributes"].(map[string]any)
+					require.NotContains(t, attrs, "gen_ai.input.messages")
+					require.NotContains(t, attrs, "gen_ai.output.messages")
 				}
 			}
 			require.Equal(t, tc.wantInWindow, gotInWindow)
@@ -818,7 +821,7 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		require.EqualValues(t, 1, meta["spanCount"])
 	})
 
-	t.Run("mixed_inventory_attaches_context_only_to_residual_traces", func(t *testing.T) {
+	t.Run("mixed_inventory_attaches_context_and_explicit_empty_arrays_on_residual_traces", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer db.Close()
@@ -828,10 +831,13 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		mock.ExpectQuery("SELECT r.trace_id,r.span_count,r.source_bytes,r.max_bytes,").WillReturnRows(
 			sqlmock.NewRows([]string{"trace_id", "span_count", "source_bytes", "max_bytes", "receipt", "expected"}).
 				AddRow("cleanTrace", 1, 2048, 2048, []byte(receiptJSON), 1).
-				AddRow("crossTrace", 1, 2048, 2048, nil, nil),
+				AddRow("crossTrace", 1, 2048, 2048, nil, nil).
+				AddRow("emptyTrace", 1, 2048, 2048, nil, nil),
 		)
 		mock.ExpectQuery("SELECT trace_id,.*trace_id IN").WillReturnRows(
-			windowSpanRows().AddRow("crossTrace", "child", `{"aivision.space.id":"space","aivision.agent.id":"agent"}`, `{"langfuse.observation.type":"GENERATION"}`, `[]`, `[]`, `{}`, "100000000", "100000001", 0),
+			windowSpanRows().
+				AddRow("crossTrace", "child", `{"aivision.space.id":"space","aivision.agent.id":"agent"}`, `{"langfuse.observation.type":"GENERATION"}`, `[]`, `[]`, `{}`, "100000000", "100000001", 0).
+				AddRow("emptyTrace", "solo", `{"aivision.space.id":"space","aivision.agent.id":"agent"}`, `{"langfuse.observation.type":"GENERATION"}`, `[]`, `[]`, `{}`, "100000002", "100000003", 0),
 		)
 		mock.ExpectQuery(`SELECT trace_id,COUNT\(\*\) AS span_count,.*AND \(timestamp<\? OR timestamp>=\?\) GROUP BY BINARY trace_id,trace_id`).WillReturnRows(
 			contextPreflightRows().AddRow("crossTrace", 1, 3000, 3000),
@@ -851,8 +857,8 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		require.Equal(t, mixedPricingInventoryContract, mixed["contract"])
 		require.Equal(t, "v1", mixed["pricingContext"])
 		require.EqualValues(t, 1, mixed["contextSpanCount"])
-		require.EqualValues(t, 2, mixed["traceCount"])
-		require.EqualValues(t, 2, mixed["spanCount"])
+		require.EqualValues(t, 3, mixed["traceCount"])
+		require.EqualValues(t, 3, mixed["spanCount"])
 
 		projected := mixed["projected"].(map[string]any)
 		projMeta := projected["meta"].(map[string]any)
@@ -861,12 +867,21 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		require.EqualValues(t, 1, projMeta["spanCount"])
 
 		raw := mixed["raw"].([]map[string]any)
-		require.Len(t, raw, 1)
+		require.Len(t, raw, 2)
 		require.Equal(t, "crossTrace", raw[0]["traceId"])
 		ctxSpans := raw[0]["contextSpans"].([]map[string]any)
 		require.Len(t, ctxSpans, 1)
 		require.Equal(t, "parent", ctxSpans[0]["span_id"])
 		require.NotContains(t, ctxSpans[0]["attributes"].(map[string]any), "gen_ai.input.messages")
+
+		require.Equal(t, "emptyTrace", raw[1]["traceId"])
+		emptyCtx, ok := raw[1]["contextSpans"].([]map[string]any)
+		require.True(t, ok)
+		require.NotNil(t, emptyCtx)
+		require.Empty(t, emptyCtx)
+		encodedEmpty, err := json.Marshal(raw[1])
+		require.NoError(t, err)
+		require.Contains(t, string(encodedEmpty), `"contextSpans":[]`)
 	})
 
 	t.Run("mixed_inventory_context_resource_budget_returns_413_without_fallback", func(t *testing.T) {
@@ -938,6 +953,79 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		(&handler{}).writeBackendError(w, err)
 		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ordinary_inventory_wire_budget_preserves_fallback_without_context_header", func(t *testing.T) {
+		multiGroupReceipt := `[` +
+			`{"provider":"p1","model":"m1","values":{"billableCalls":"1"}},` +
+			`{"provider":"p2","model":"m2","values":{"billableCalls":"1"}},` +
+			`{"provider":"p3","model":"m3","values":{"billableCalls":"1"}},` +
+			`{"provider":"p4","model":"m4","values":{"billableCalls":"1"}}` +
+			`]`
+		// Without PricingContext: 4 groups exceed traceWindowEnvelopeReserve+2048 in
+		// pricingInventory, so it preserves the original fallback to metrics-window.
+		t.Run("without_pricing_context_falls_back", func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			mock.ExpectBegin()
+			expectProjectionMaintenance(mock, true, false)
+			mock.ExpectQuery("SELECT r.trace_id,r.span_count,r.source_bytes,r.max_bytes,").WillReturnRows(
+				sqlmock.NewRows([]string{"trace_id", "span_count", "source_bytes", "max_bytes", "receipt", "expected"}).
+					AddRow("cleanTrace", 4, 4096, 1024, []byte(multiGroupReceipt), 4),
+			)
+			// Falls back to metrics-window with pricingTraceFilter inside the same tx.
+			mock.ExpectQuery("SELECT COUNT\\(DISTINCT BINARY trace_id\\)").WillReturnRows(
+				sqlmock.NewRows([]string{"traces", "spans", "bytes", "max_bytes"}).AddRow(1, 4, 4096, 1024),
+			)
+			expectMetricsWindowStoredColumns(mock)
+			mock.ExpectQuery(`SELECT COALESCE\(MAX\(OCTET_LENGTH\(p.row_json\)\),0\) FROM`).WillReturnRows(
+				sqlmock.NewRows([]string{"max_projection_bytes"}).AddRow(512),
+			)
+			mock.ExpectQuery("SELECT r.trace_id,r.span_count,p.agent_uuid,").WillReturnRows(
+				sqlmock.NewRows([]string{"trace_id", "span_count", "agent_uuid", "row_json", "row_keys", "metrics", "operation_previews", "source_revision"}).
+					AddRow("cleanTrace", 4, "agent", `{"trace_id":"cleanTrace"}`, `["trace_id"]`, nil, nil, 1),
+			)
+			mock.ExpectQuery("SELECT trace_id,.*NOT EXISTS").WillReturnRows(windowSpanRows())
+			mock.ExpectCommit()
+
+			p := windowTestParams()
+			p.PricingInventory = pricingMixed
+			p.PricingContext = false
+			res, err := store.traceWindowRepresentation(context.Background(), "org", p, false, traceWindowEnvelopeReserve+2048, true)
+			require.NoError(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+			page := res.(map[string]any)
+			require.Equal(t, traceMetricsWindowContract, page["contract"])
+			require.NotContains(t, page["meta"].(map[string]any), "pricingContext")
+		})
+
+		// With PricingContext: returns 413 directly without fallback scans.
+		t.Run("with_pricing_context_returns_413_directly", func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			mock.ExpectBegin()
+			expectProjectionMaintenance(mock, true, false)
+			mock.ExpectQuery("SELECT r.trace_id,r.span_count,r.source_bytes,r.max_bytes,").WillReturnRows(
+				sqlmock.NewRows([]string{"trace_id", "span_count", "source_bytes", "max_bytes", "receipt", "expected"}).
+					AddRow("cleanTrace", 4, 4096, 1024, []byte(multiGroupReceipt), 4),
+			)
+			mock.ExpectRollback()
+
+			p := windowTestParams()
+			p.PricingInventory = pricingMixed
+			p.PricingContext = true
+			res, err := store.traceWindowRepresentation(context.Background(), "org", p, false, traceWindowEnvelopeReserve+2048, true)
+			require.ErrorIs(t, err, errTraceWindowPayloadBudget)
+			require.Nil(t, res)
+			w := httptest.NewRecorder()
+			(&handler{}).writeBackendError(w, err)
+			require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	})
 
 	t.Run("pricing_groups_fallback_still_attaches_context", func(t *testing.T) {
@@ -1060,8 +1148,31 @@ func TestPricingInventoryContractsWithPricingContext(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 
 		require.Len(t, details[0]["contextSpans"].([]map[string]any), 1)
-		require.NotContains(t, details[1], "contextSpans")
+		midCtx, ok := details[1]["contextSpans"].([]map[string]any)
+		require.True(t, ok)
+		require.NotNil(t, midCtx)
+		require.Empty(t, midCtx)
 		require.Len(t, details[totalTraces-1]["contextSpans"].([]map[string]any), 1)
+	})
+
+	t.Run("empty_context_framing_budget_fails_closed_before_preflight", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+		store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+		mock.ExpectBegin()
+		mock.ExpectRollback()
+		tx, err := db.Begin()
+		require.NoError(t, err)
+		// Budget has room for 0 context groups (only envelope reserve).
+		_, err = store.attachPricingContext(
+			context.Background(), tx, "org", windowTestParams(),
+			[]map[string]any{{"traceId": "t1", "spans": []map[string]any{{"span_id": "s1"}}}},
+			1, 1024, newTraceWindowWireBudget(traceWindowEnvelopeReserve),
+		)
+		require.ErrorIs(t, err, errTraceWindowPayloadBudget)
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -1081,24 +1192,36 @@ func TestWindowWireBudgetCoversPricingContextHTTPEncoding(t *testing.T) {
 			"spans":        []map[string]any{{"span_id": "child"}},
 			"contextSpans": []map[string]any{ctxSpan},
 		},
+		{
+			"traceId":      "verified-empty",
+			"spans":        []map[string]any{{"span_id": "solo"}},
+			"contextSpans": []map[string]any{},
+		},
 	}
 	meta := map[string]any{
 		"from": int64(100), "to": int64(200), "space_id": "space", "user": "owner",
 		"agent_product": "product", "agent_uuid": "agent", "projection_context": strings.Repeat("a", 64),
-		"raw": true, "traceCount": int64(1), "spanCount": int64(1), "rawSpanCount": int64(1),
-		"projectedTraceCount": int64(0), "rawTraceCount": 1, "omittedAgentTraceCount": int64(0),
+		"raw": true, "traceCount": int64(2), "spanCount": int64(2), "rawSpanCount": int64(2),
+		"projectedTraceCount": int64(0), "rawTraceCount": 2, "omittedAgentTraceCount": int64(0),
 		"representation": "metrics-v1", "pricingContext": pricingContextVersion, "contextSpanCount": int64(1),
 	}
 	budget := newTraceWindowWireBudget(traceWindowPayloadLimit)
-	require.NoError(t, budget.addRawGroup("cross"))
-	require.NoError(t, budget.addRow(details[0]["spans"].([]map[string]any)[0]))
-	require.NoError(t, budget.addContextGroup())
-	require.NoError(t, budget.addRow(ctxSpan))
+	for _, detail := range details {
+		require.NoError(t, budget.addRawGroup(detail["traceId"].(string)))
+		for _, span := range detail["spans"].([]map[string]any) {
+			require.NoError(t, budget.addRow(span))
+		}
+		require.NoError(t, budget.addContextGroup())
+		for _, span := range detail["contextSpans"].([]map[string]any) {
+			require.NoError(t, budget.addRow(span))
+		}
+	}
 	require.NoError(t, budget.validateEnvelope(meta))
 
 	rec := httptest.NewRecorder()
 	writeJSON(rec, http.StatusOK, traceWindowResponse(meta, []map[string]any{}, details))
 	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"contextSpans":[]`)
 	require.LessOrEqual(t, rec.Body.Len(), budget.used)
 	require.LessOrEqual(t, budget.used, traceWindowPayloadLimit)
 }
